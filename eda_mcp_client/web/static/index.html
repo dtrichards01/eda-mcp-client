@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EDA MCP Client</title>
+  <link rel="stylesheet" href="/static/style.css?v=2" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">EDA</span>
+      <div>
+        <h1>MCP Client</h1>
+        <p class="subtitle">Nokia Event-Driven Automation</p>
+      </div>
+    </div>
+    <div id="status" class="status loading">Connecting…</div>
+  </header>
+
+  <main class="layout chat-active">
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="chat">Chat</button>
+      <button class="tab" data-tab="transactions">Transactions</button>
+      <button class="tab" data-tab="tools">Tools</button>
+      <button class="tab" data-tab="prompts">Prompts</button>
+      <button class="tab" data-tab="templates">Templates</button>
+      <button class="tab" data-tab="resources">Resources</button>
+    </nav>
+
+    <section id="panel-tools" class="panel">
+      <div class="split">
+        <div class="list-pane">
+          <div class="pane-header">
+            <h2>Tools</h2>
+            <button id="refresh-tools" class="btn secondary">Refresh</button>
+          </div>
+          <input id="tool-search" class="search" placeholder="Search tools…" />
+          <ul id="tool-list" class="item-list"></ul>
+        </div>
+        <div class="detail-pane">
+          <h2 id="tool-title">Select a tool</h2>
+          <p id="tool-desc" class="muted"></p>
+          <div id="tool-workspace">
+            <div id="generic-tool-form">
+              <label for="tool-args">Arguments (JSON)</label>
+              <textarea id="tool-args" rows="10" spellcheck="false">{}</textarea>
+              <button id="call-tool" class="btn primary" disabled>Run tool</button>
+            </div>
+            <div id="transactions-tool-form" class="hidden">
+              <div class="txn-toolbar">
+                <button id="load-transactions" class="btn primary">Load transactions</button>
+                <input id="txn-filter" class="search" placeholder="Filter by ID, description, state, user…" />
+              </div>
+              <div class="txn-table-wrap">
+                <table class="txn-table">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>State</th>
+                      <th>Success</th>
+                      <th>Dry run</th>
+                      <th>Description</th>
+                      <th>User</th>
+                      <th>Completed</th>
+                    </tr>
+                  </thead>
+                  <tbody id="txn-rows"></tbody>
+                </table>
+              </div>
+              <p class="muted txn-hint">Lists the <strong>full EDA transaction log</strong> (not the limited MCP <code>get-transactions</code> EQL view). Click a row to select it, then use Revert/Restore below.</p>
+            </div>
+            <div id="transaction-detail-tool-form" class="hidden">
+              <label for="txn-detail-id">Transaction ID</label>
+              <div class="txn-detail-row">
+                <input id="txn-detail-id" class="search" type="number" placeholder="e.g. 4035" />
+                <button id="load-transaction-detail" class="btn primary">Load details</button>
+              </div>
+              <div class="txn-action-row">
+                <button id="txn-revert" type="button" class="btn secondary">Revert</button>
+                <button id="txn-restore" type="button" class="btn secondary">Restore</button>
+              </div>
+              <p class="muted">Tip: load the transaction list first, then click an ID to auto-fill.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-transactions" class="panel">
+      <div class="split">
+        <div class="list-pane">
+          <div class="pane-header">
+            <h2>All transactions</h2>
+            <button id="panel-load-transactions" class="btn secondary">Refresh</button>
+          </div>
+          <input id="panel-txn-filter" class="search" placeholder="Filter by ID, description, state, user…" />
+          <div class="txn-table-wrap txn-table-wrap-tall scroll-region">
+            <table class="txn-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>State</th>
+                  <th>Success</th>
+                  <th>Dry run</th>
+                  <th>Description</th>
+                  <th>User</th>
+                  <th>Completed</th>
+                </tr>
+              </thead>
+              <tbody id="panel-txn-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="detail-pane txn-detail-pane">
+          <div class="pane-header">
+            <h2 id="panel-txn-title">Transaction detail</h2>
+            <button id="panel-copy-txn-id" class="btn secondary" disabled>Copy ID</button>
+          </div>
+          <div class="txn-detail-row">
+            <input id="panel-txn-detail-id" class="search" type="number" placeholder="Transaction ID, e.g. 4035" />
+            <button id="panel-load-txn-detail" class="btn primary">Load</button>
+          </div>
+          <div class="txn-action-row">
+            <button id="panel-revert-txn" type="button" class="btn secondary">Revert</button>
+            <button id="panel-restore-txn" type="button" class="btn secondary">Restore</button>
+          </div>
+          <div id="panel-txn-summary" class="txn-summary muted">Select a transaction from the list or enter an ID.</div>
+          <h3 class="txn-subheading">Execution detail</h3>
+          <pre id="panel-txn-detail" class="txn-detail-box">No transaction loaded.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-templates" class="panel">
+      <div class="split">
+        <div class="list-pane">
+          <div class="pane-header">
+            <h2>Templates</h2>
+            <button id="refresh-templates" class="btn secondary">Refresh</button>
+          </div>
+          <ul id="template-service-list" class="item-list">
+            <li class="active" data-template="virtualnetwork">
+              <span class="item-title">VirtualNetwork</span>
+              <span class="item-desc muted">L2 / L2+IRB / L3 routed profiles</span>
+            </li>
+          </ul>
+        </div>
+        <div class="detail-pane template-detail-pane">
+          <h2 id="template-title">VirtualNetwork</h2>
+          <p id="template-desc" class="muted">Opinionated service templates with partial spec exposure.</p>
+          <h3 class="txn-subheading">Profile</h3>
+          <div id="vnet-profile-cards" class="template-profile-cards"></div>
+          <h3 class="txn-subheading">Parameters</h3>
+          <form id="vnet-template-form" class="template-form" autocomplete="off"></form>
+          <div class="template-actions">
+            <button type="button" id="vnet-preview-cr" class="btn secondary">Preview CR</button>
+            <button type="button" id="vnet-dry-run" class="btn primary">Dry run</button>
+            <button type="button" id="vnet-confirm-apply" class="btn secondary" disabled>Confirm</button>
+          </div>
+          <pre id="vnet-template-result" class="template-result muted">Select a profile and fill in the required fields.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-resources" class="panel">
+      <div class="split">
+        <div class="list-pane">
+          <div class="pane-header">
+            <h2>Resources</h2>
+            <button id="refresh-resources" class="btn secondary">Refresh</button>
+          </div>
+          <ul id="resource-list" class="item-list"></ul>
+        </div>
+        <div class="detail-pane">
+          <h2>Read resource</h2>
+          <label for="resource-uri">URI</label>
+          <input id="resource-uri" class="search" placeholder="eda://…" />
+          <button id="read-resource" class="btn primary">Read</button>
+        </div>
+      </div>
+    </section>
+
+    
+    <section id="panel-chat" class="panel active">
+      <div class="chat-layout">
+        <div class="chat-header">
+          <h2>Assistant</h2>
+          <p id="chat-status" class="muted">Checking configuration…</p>
+          <button id="chat-clear" class="btn secondary">Clear</button>
+        </div>
+        <div id="chat-messages" class="chat-messages scroll-region">
+          <div class="chat-bubble assistant">
+            <p>Ask about your EDA cluster, transactions, or MCP tools. Reasoning and tool picks appear before each answer. I can call MCP tools and search the web.</p>
+          </div>
+        </div>
+        <ul id="chat-prompt-suggest" class="chat-prompt-suggest hidden" role="listbox" aria-label="Prompt suggestions"></ul>
+        <div class="chat-composer">
+          <div class="chat-composer-input-wrap">
+            <textarea id="chat-input" rows="3" placeholder="e.g. run deploy-fabric fabric_name=pod-1 · list prompts · show fabrics…" spellcheck="false" autocomplete="off"></textarea>
+          </div>
+          <div class="chat-actions">
+            <span id="chat-hint" class="muted">Enter to send · Shift+Enter for newline</span>
+            <button type="button" id="chat-send" class="btn primary" disabled>Send</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-prompts" class="panel">
+      <div class="split">
+        <div class="list-pane">
+          <div class="pane-header">
+            <h2>Prompts</h2>
+            <button id="refresh-prompts" class="btn secondary">Refresh</button>
+          </div>
+          <ul id="prompt-list" class="item-list"></ul>
+        </div>
+        <div class="detail-pane">
+          <h2 id="prompt-title">Select a prompt</h2>
+          <p id="prompt-desc" class="muted"></p>
+          <label for="prompt-args">Arguments (JSON)</label>
+          <textarea id="prompt-args" rows="8" spellcheck="false">{}</textarea>
+          <button id="get-prompt" class="btn primary" disabled>Render prompt</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="output">
+      <div class="pane-header">
+        <h2>Output</h2>
+        <button id="clear-output" class="btn secondary">Clear</button>
+      </div>
+      <pre id="output" class="output-box">Ready.</pre>
+    </aside>
+  </main>
+
+  <script src="/static/app.js?v=34"></script>
+</body>
+</html>

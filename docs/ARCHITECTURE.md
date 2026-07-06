@@ -1,351 +1,357 @@
-# EDA MCP Client — Architecture
+# Architecture
 
-This document describes the architecture of **eda-mcp-client**: a Python MCP client and web UI for Nokia [Event-Driven Automation (EDA)](https://docs.eda.dev/).
+This document describes the system design of **eda-mcp-client** — a Python MCP client and web UI for Nokia Event-Driven Automation (EDA).
 
-## High-level overview
+## Overview
 
-The project has three layers:
+eda-mcp-client connects to the EDA cluster's built-in MCP server over **Streamable HTTP** at `{EDA_HOST}/core/mcp`. It provides:
 
-1. **Core MCP client** (`eda_mcp_client/`) — connects to EDA's Streamable HTTP MCP endpoint at `{EDA_HOST}/core/mcp`, handles auth/token refresh, and exposes CLI commands.
-2. **Web application** (`eda_mcp_client/web/`) — FastAPI server with a browser UI, chat agent, deterministic query routing, workflow/template executors, and REST API wrappers.
-3. **EDA cluster** (external) — MCP tools (`trans-post-transaction`, `list-eda-resources`, `eql`, etc.), REST transaction APIs, and CR data.
+- A **CLI** (`eda-mcp`) for listing and invoking MCP tools, resources, and prompts
+- A **library** (`EdaMcpClient`) for programmatic access
+- A **FastAPI web UI** (`eda-mcp-web`) with tool explorer, transaction log, chat agent, and workflow/template execution
 
 ```mermaid
 flowchart TB
-    subgraph UI["Browser UI (static/)"]
-        Chat[Chat tab]
-        Templates[Templates tab]
-        Tools[Tools / Transactions / Prompts / Resources]
+    subgraph clients [Client Layer]
+        CLI[eda-mcp CLI]
+        WEB[eda-mcp-web FastAPI]
+        LIB[EdaMcpClient library]
     end
 
-    subgraph Web["FastAPI (app.py)"]
-        API["/api/* endpoints"]
-        ChatEP["/api/chat"]
-        Dedup["Chat dedup cache"]
+    subgraph core [Core Package]
+        AUTH[auth.py TokenProvider]
+        CLIENT[client.py MCP session]
+        TXN[transactions.py REST plus MCP fallback]
     end
 
-    subgraph Agent["Chat agent (chat.py)"]
-        Prefetch["Prefetch routing"]
-        LLM["Ollama / OpenAI"]
-        Exec["execute_tool()"]
+    subgraph web [Web Layer]
+        CHAT[chat.py LLM agent]
+        ROUTER[tool_router.py query_resolver.py]
+        WF[workflow_executor.py]
+        GW[transaction_gateway.py]
+        TMPL[service_templates/]
+        FMT[formatters.py]
     end
 
-    subgraph Local["Local tool layer"]
-        Router["tool_router / query_resolver / prompt_tools"]
-        WF["workflow_executor"]
-        VNet["vnet_template_executor"]
-        GW["transaction_gateway"]
+    subgraph external [External Services]
+        EDA_MCP[EDA MCP Server /core/mcp]
+        EDA_REST[EDA Core REST API]
+        KC[Keycloak token endpoint]
+        LLM[Ollama / OpenAI]
     end
 
-    subgraph MCP["EdaMcpClient"]
-        Session["MCP Streamable HTTP session"]
-    end
-
-    subgraph EDA["EDA cluster"]
-        MCPTools["MCP tools"]
-        REST["REST /core/transaction/*"]
-    end
-
-    UI --> API
-    Chat --> ChatEP
-    Templates --> API
-    ChatEP --> Dedup
-    ChatEP --> Agent
-    Prefetch --> Router
-    LLM --> Exec
-    Exec --> Local
-    WF --> GW
-    VNet --> GW
-    GW --> Session
-    Exec --> Session
-    Session --> MCPTools
-    API --> Session
-    WF --> REST
+    CLI --> CLIENT
+    LIB --> CLIENT
+    WEB --> CLIENT
+    WEB --> TXN
+    WEB --> CHAT
+    CHAT --> ROUTER
+    CHAT --> WF
+    CHAT --> GW
+    CHAT --> TMPL
+    CHAT --> FMT
+    CLIENT --> AUTH
+    CLIENT --> EDA_MCP
+    TXN --> EDA_REST
+    TXN --> EDA_MCP
+    AUTH --> KC
+    CHAT --> LLM
+    GW --> EDA_MCP
 ```
 
-## Package layout
+## Package Layout
 
-| Path | Role |
-|------|------|
-| `eda_mcp_client/client.py` | `EdaMcpClient` — MCP session, `call_tool`, `call_tool_unvalidated` |
-| `eda_mcp_client/auth.py` | Keycloak password grant, token refresh, shared `TokenProvider` |
-| `eda_mcp_client/transactions.py` | Transaction list/detail via REST + MCP fallback; revert/restore |
-| `eda_mcp_client/cli.py` | `eda-mcp` CLI (`list-tools`, `call-tool`, `list-transactions`, …) |
-| `eda_mcp_client/web/app.py` | FastAPI app, REST API, chat endpoint with request deduplication |
-| `eda_mcp_client/web/chat.py` | Chat agent: `run_chat`, `execute_tool`, `ChatConfig` |
-| `eda_mcp_client/web/prompt_tools.py` | MCP prompt / workflow / vnet prefetch routing |
-| `eda_mcp_client/web/query_resolver.py` | List/detail/EQL prefetch planning, disambiguation |
-| `eda_mcp_client/web/tool_router.py` | `auto_tool_calls_for_query`, `LOCAL_ONLY_TOOLS` |
-| `eda_mcp_client/web/workflow_executor.py` | Fabric create dry-run/apply, confirm/revert flows |
-| `eda_mcp_client/web/transaction_gateway.py` | Single deduplicated entry for `trans-post-transaction` |
-| `eda_mcp_client/web/service_templates/virtualnetwork_template.py` | VNet CR builder, profiles, validation |
-| `eda_mcp_client/web/service_templates/vnet_template_executor.py` | VNet dry-run via transactions |
-| `eda_mcp_client/web/cr_catalog.py` | CR type catalog and alias resolution |
-| `eda_mcp_client/web/formatters.py` | Markdown tables, transaction/error display |
-| `eda_mcp_client/web/static/` | `index.html`, `app.js`, `style.css` |
+```
+eda_mcp_client/
+├── __init__.py          # Public exports (EdaMcpClient)
+├── auth.py              # Keycloak token acquisition and auto-refresh
+├── client.py            # MCP Streamable HTTP session wrapper
+├── cli.py               # argparse CLI entry point
+├── transactions.py      # Transaction list/detail/revert/restore helpers
+└── web/
+    ├── app.py           # FastAPI routes and static UI
+    ├── chat.py          # LLM chat agent with tool execution
+    ├── session.py       # Short-lived MCP connection helper
+    ├── tool_router.py   # Tool name normalization and auto-routing
+    ├── query_resolver.py# Natural-language query to prefetch plans
+    ├── workflow_executor.py  # Deterministic workflow execution
+    ├── transaction_gateway.py  # Deduplicated trans-post-transaction
+    ├── transaction_args.py   # Transaction argument normalization
+    ├── formatters.py    # Markdown/table display formatters
+    ├── cr_catalog.py    # CR type catalog and routing guide
+    ├── cr_enrichment.py # VirtualNetwork detail enrichment
+    ├── prompt_tools.py  # MCP prompt and workflow prefetch
+    ├── prompt_workflow.py
+    ├── workflow_definitions.py
+    ├── workflow_definition_executor.py
+    ├── eql_views.py / eql_filters.py / eql_compose.py
+    ├── eda_docs.py / eda_crd.py / knowledge_router.py
+    ├── service_templates/
+    │   ├── virtualnetwork_template.py
+    │   └── vnet_template_executor.py
+    └── static/          # index.html, app.js, style.css
+```
 
-## MCP and local tools
+## Authentication
 
-### EDA MCP tools (remote)
-
-The client discovers tools from the EDA MCP server. Common tools used by this project:
-
-| MCP tool name | Purpose |
-|---------------|---------|
-| `trans-post-transaction` | Submit create/update/delete transactions (dry-run or apply) |
-| `list-eda-resources` | List CRs by group/version/kind |
-| `get-eda-resource` | Fetch one CR by kind/name |
-| `eql` | Run EQL queries |
-| `get-transactions` | Fallback transaction list (EQL view) |
-| `trans-get-result-execution-v3` | Transaction execution detail fallback |
-
-Hyphenated names are the raw MCP identifiers. The chat layer exposes **underscore aliases** (e.g. `list_eda_resources`) that map to the correct MCP calls with catalog-derived arguments.
-
-### Local-only tools (`LOCAL_ONLY_TOOLS`)
-
-These are implemented in `execute_tool()` in `chat.py` — they never call MCP by that name directly:
-
-- **Resource queries:** `list_eda_resources`, `get_eda_cr`, `list_eda_toponodes`, `query_eda_view`, `run_eda_eql`
-- **Transactions:** `list_eda_transactions`, `get_eda_transaction_detail`
-- **Workflows:** `list_eda_workflow_catalog`, `list_eda_prompts`, `run_eda_prompt`, `start_workflow`, `list_eda_workflow_runs`
-- **Templates:** `get_vnet_template_schema`, `create_vnet_template`
-- **Knowledge:** `read_eda_docs`, `lookup_eda_crd`, `web_search`, `fetch_url`
-
-`transaction_gateway.post_transaction()` is the **only** path that posts to `trans-post-transaction`, using `call_tool_unvalidated` to avoid duplicate posts when MCP output-schema validation fails after the server already executed the transaction.
-
-## Chat agent flow
+Authentication is handled by `TokenProvider` in `auth.py`. Credentials load from environment variables (via `.env`).
 
 ```mermaid
 sequenceDiagram
-    participant U as User
-    participant API as /api/chat
-    participant RC as run_chat
-    participant PR as Prefetch routers
-    participant EX as execute_tool
-    participant GW as transaction_gateway
-    participant MCP as EDA MCP
+    participant App as Client / Web UI
+    participant TP as TokenProvider
+    participant KC as Keycloak
+    participant EDA as EDA MCP / REST
 
-    U->>API: messages + workflow_pending
-    API->>API: fingerprint dedup (10s TTL)
-    API->>RC: run_chat()
-
-    alt confirm / revert / undo
-        RC->>RC: try_apply_workflow_confirm / try_undo_workflow_applied
-        RC->>EX: trans-post-transaction (apply)
-        EX->>GW: post_transaction
-        GW->>MCP: trans-post-transaction
-    else prefetch mode (default)
-        RC->>PR: resolve_prefetch_calls(query)
-        PR-->>RC: tool call plan
-        RC->>EX: execute planned tools
-        EX->>MCP: list-eda-resources, eql, etc.
-    else full agent mode
-        RC->>RC: LLM loop (up to CHAT_MAX_TOOL_ROUNDS)
-        RC->>EX: model-selected tools
+    App->>TP: get_access_token()
+    alt JWT still valid with buffer
+        TP-->>App: cached access_token
+    else refresh_token available
+        TP->>KC: grant_type=refresh_token
+        KC-->>TP: new access_token + refresh_token
+        TP-->>App: access_token
+    else password grant configured
+        TP->>KC: grant_type=password
+        KC-->>TP: access_token + refresh_token
+        TP-->>App: access_token
+    else static EDA_TOKEN
+        TP-->>App: EDA_TOKEN warn if expired
     end
-
-    RC-->>API: reply, tool_trace, workflow_pending
-    API-->>U: JSON response
+    App->>EDA: Authorization Bearer token
 ```
 
-### Agent modes (`CHAT_AGENT_MODE`)
+| Variable | Purpose |
+|----------|---------|
+| `EDA_HOST` | EDA API ingress URL |
+| `EDA_VERIFY_SSL` | TLS verification (default `false` for local dev) |
+| `EDA_TOKEN` | Pre-issued bearer token (short-lived, no auto-refresh) |
+| `EDA_REFRESH_TOKEN` | Optional seed refresh token |
+| `EDA_MCP_CLIENT_ID` / `EDA_MCP_CLIENT_SECRET` | Keycloak client credentials |
+| `EDA_MCP_USER` / `EDA_MCP_PASS` | Password grant (recommended for automation) |
+| `EDA_TOKEN_REFRESH_BUFFER_SECONDS` | Refresh before expiry (default 60s) |
 
-| Mode | Behavior |
-|------|----------|
-| `prefetch` (default) | Deterministic routing for lists, EQL views, docs, prompts, workflows — fast, works with small local models |
-| `full` | No prefetch; LLM must choose and iterate over tools (better with capable models) |
+`EdaMcpClient` uses a **shared** `TokenProvider` by default so dry-run and confirm operations reuse refreshed credentials.
 
-### Prefetch routing order (`resolve_prefetch_calls`)
+## MCP Client (`client.py`)
 
-1. Transaction undo commands (`revert 4087`) — handled in `run_chat`, not prefetch
-2. **Prompt/workflow/vnet** — `plan_prompt_prefetch` in `prompt_tools.py`
-3. **Combine context** — e.g. merge EVI + VNI from prior messages
-4. **Detail with context** — `get_eda_cr` using prior list context
-5. **Generic list/EQL** — `auto_tool_calls_for_query` in `tool_router.py`
+`EdaMcpClient` wraps the official MCP Python SDK's `streamable_http_client`:
 
-## Create-fabric workflow
+1. Creates an `httpx.AsyncClient` with `BearerAuth` (auto-refreshes on each request)
+2. Opens a `ClientSession` and calls `initialize()`
+3. Exposes `list_tools`, `list_resources`, `call_tool`, `read_resource`, `get_prompt`
 
-Triggered by chat (`run create-fabric fabric_name=X fabric_namespace=Y`) or MCP prompt routing.
+**Structured content workaround:** Some EDA tools return results without valid `structuredContent` schemas. `call_tool` catches SDK validation errors and retries via `call_tool_unvalidated` (raw `send_request`). **Important:** `transaction_gateway.py` always uses `call_tool_unvalidated` for `trans-post-transaction` to avoid double-posting when validation fails after the server has already executed.
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant WF as workflow_executor
-    participant EX as execute_tool
-    participant GW as transaction_gateway
-    participant MCP as EDA MCP
+## Transaction Layer (`transactions.py`)
 
-    U->>WF: run create-fabric ...
-    WF->>EX: list_eda_resources (pools)
-    EX->>MCP: list-eda-resources
-    WF->>WF: build_fabric_cr()
-    WF->>EX: trans-post-transaction (dryRun=true)
-    EX->>GW: post_transaction
-    GW->>MCP: trans-post-transaction
-    WF-->>U: summary + workflow_pending.tx_args
+Transaction operations prefer the EDA Core REST API with MCP tool fallback:
 
-    U->>WF: confirm
-    WF->>EX: trans-post-transaction (dryRun=false, same crs)
-    EX->>GW: post_transaction
-    GW->>MCP: trans-post-transaction
-    WF-->>U: applied + transaction_id + workflow_applied
-```
+| Operation | Primary path | Fallback |
+|-----------|-------------|----------|
+| List | `GET /core/transaction/v2/result/summary` | MCP `get-transactions` |
+| Detail | `GET /core/transaction/v3/result/execution/{id}` | MCP `trans-get-result-execution-v3` |
+| Revert | `POST /core/transaction/v2/revert/{id}` | MCP `trans-revert-transaction` |
+| Restore | `POST /core/transaction/v2/restore/{id}` | MCP `trans-restore-transaction` |
 
-Key functions:
+`wait_for_transaction_summary()` polls the transaction list until a row reaches a terminal state.
 
-- `dry_run_create_fabric()` — discovers IP/subnet/index pools, builds Fabric CR, posts dry-run
-- `apply_workflow_confirm()` / `apply_pending_fabric_workflow()` — sets `dryRun=false` on stored `tx_args`
-- `try_apply_workflow_confirm()` — chat entry for **confirm** / **yes** / **apply**
+## Transaction Gateway (`transaction_gateway.py`)
 
-## VirtualNetwork template flow
-
-Profiles: `l2-only`, `l2-irb`, `l3-routed-only` (see `virtualnetwork_template.py`).
-
-```mermaid
-sequenceDiagram
-    participant UI as Templates tab / Chat
-    participant VT as virtualnetwork_template
-    participant VE as vnet_template_executor
-    participant GW as transaction_gateway
-    participant MCP as EDA MCP
-
-    UI->>VT: template_schema / build_virtualnetwork_cr
-    UI->>VE: dry_run_vnet_template
-    VE->>GW: post_transaction (dryRun=true)
-    GW->>MCP: trans-post-transaction
-    VE-->>UI: workflow_pending (prompt=vnet-template)
-
-    UI->>VE: confirm (via apply_workflow_confirm)
-    VE->>GW: post_transaction (dryRun=false)
-    GW->>MCP: trans-post-transaction
-```
-
-REST endpoints (also used by Templates tab):
-
-- `GET /api/templates/virtualnetwork` — schema
-- `POST /api/templates/virtualnetwork/preview` — build CR without posting
-- `POST /api/templates/virtualnetwork/dry-run` — dry-run transaction
-- `POST /api/templates/virtualnetwork/confirm` — apply pending `workflow_pending`
-
-## Query routing
+All write paths (workflows, templates, chat agent) must post transactions through `post_transaction()`:
 
 ```mermaid
 flowchart TD
-    Q[User query] --> N{normalize_run_query}
-    N --> P{plan_prompt_prefetch}
-    P -->|match| PT[run_eda_prompt / start_workflow / create_vnet_template]
-    P -->|no| C{plan_combine_from_context}
-    C -->|match| EQL1[query_eda_view]
-    C -->|no| D{plan_detail_with_context}
-    D -->|match| GET[get_eda_cr]
-    D -->|no| A{auto_tool_calls_for_query}
-    A --> L[list_eda_resources]
-    A --> V[query_eda_view]
-    A --> K[read_eda_docs / lookup_eda_crd]
-    A --> T[list_eda_transactions]
-    A --> S[_suggestions ambiguous]
+    A[post_transaction args] --> B[Normalize + fingerprint SHA-256]
+    B --> C{Cache hit within 60s TTL?}
+    C -->|yes| D[Return cached result + _deduplicated]
+    C -->|no| E{In-flight task for fingerprint?}
+    E -->|yes| F[Await existing asyncio.Task]
+    E -->|no| G[Create task call_tool_unvalidated trans-post-transaction]
+    G --> H[Cache result]
+    F --> I[Return result]
+    H --> I
 ```
 
-Examples:
+This prevents duplicate EDA transactions from:
 
-- `show vnets` → `list_eda_resources(resource_type=virtualnetwork)`
-- `details of vnet-1` (after a list) → `get_eda_cr(resource_type=virtualnetwork, name=vnet-1)`
-- `show evi and vni for bd-1` → `query_eda_view` with composed EQL
-- `list workflows` → `list_eda_workflow_catalog`
+- Concurrent identical requests (race condition)
+- MCP SDK structured-content validation retries after server execution
+- Chat request deduplication at the HTTP layer (`app.py`)
 
-## REST API endpoints
+## Web UI (`web/app.py`)
+
+FastAPI serves a single-page app from `static/` and exposes REST endpoints:
+
+### Status and MCP
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/` | Web UI (`index.html`) |
-| GET | `/api/status` | MCP connection status |
-| GET | `/api/tools` | List MCP tools |
-| POST | `/api/tools/call` | Call any MCP tool |
-| GET | `/api/transactions` | Full transaction log (REST preferred) |
-| GET | `/api/transactions/{id}` | Execution detail |
-| GET | `/api/transactions/{id}/summary` | Summary row |
-| POST | `/api/transactions/{id}/revert` | Revert transaction |
-| POST | `/api/transactions/{id}/restore` | Restore to transaction |
-| GET | `/api/resources` | MCP resources + templates |
-| POST | `/api/resources/read` | Read resource URI |
-| GET | `/api/workflows` | MCP prompts + WorkflowDefinition CRs |
-| GET | `/api/prompts` | List prompts |
-| POST | `/api/prompts/get` | Render prompt |
-| GET | `/api/templates/virtualnetwork` | VNet template schema |
-| POST | `/api/templates/virtualnetwork/preview` | Preview CR |
-| POST | `/api/templates/virtualnetwork/dry-run` | Dry-run apply |
-| POST | `/api/templates/virtualnetwork/confirm` | Confirm apply |
-| GET | `/api/chat/status` | Chat/LLM configuration |
-| POST | `/api/chat` | Chat agent (with dedup) |
+| `GET` | `/` | Static UI (`index.html`) |
+| `GET` | `/api/status` | Connection health, host, tool count |
+| `GET` | `/api/tools` | List MCP tools |
+| `POST` | `/api/tools/call` | Invoke an MCP tool |
+| `GET` | `/api/resources` | List resources and templates |
+| `POST` | `/api/resources/read` | Read a resource URI |
 
-## UI flows
+### Transactions
 
-### Chat tab
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/transactions` | Full transaction log |
+| `GET` | `/api/transactions/{id}` | Execution detail |
+| `GET` | `/api/transactions/{id}/summary` | Summary row from list |
+| `POST` | `/api/transactions/{id}/revert` | Revert committed transaction |
+| `POST` | `/api/transactions/{id}/restore` | Restore cluster to past state |
 
-- Sends `POST /api/chat` with message history and optional `workflow_pending` / `workflow_applied`
-- Renders markdown replies, formatted tables, tool traces, transaction details
-- **Confirm** after dry-run applies pending transaction; **revert** / **restore** undo applied workflows
-- Duplicate requests within 10s (same fingerprint, ignoring `request_id`) return cached response
+### Templates, Workflows, Prompts
 
-### Templates tab
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/templates/virtualnetwork` | VNet template JSON schema |
+| `POST` | `/api/templates/virtualnetwork/preview` | Build CR without posting |
+| `POST` | `/api/templates/virtualnetwork/dry-run` | Post with `dryRun=true` |
+| `POST` | `/api/templates/virtualnetwork/confirm` | Apply pending dry-run |
+| `GET` | `/api/workflows` | Workflow definitions and runs |
+| `GET` | `/api/prompts` | MCP prompt catalog |
+| `POST` | `/api/prompts/get` | Render a prompt |
 
-- Loads VirtualNetwork schema from `/api/templates/virtualnetwork`
-- Profile-driven form (L2 only, L2+IRB, L3 routed)
-- **Preview** → **Dry run** → **Confirm** chain mirrors chat workflow state
+### Chat
 
-### Other tabs
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/chat/status` | LLM provider, model, agent mode |
+| `POST` | `/api/chat` | Run chat turn with tool execution |
 
-- **Transactions** — full log via REST, revert/restore actions
-- **Tools** — browse and invoke raw MCP tools with JSON arguments
-- **Prompts** — list and render MCP prompts
-- **Resources** — browse and read MCP resources
+Each API handler uses `with_client()` from `session.py` — a short-lived MCP connection per request.
 
-## Configuration (environment variables)
+## Chat Agent (`chat.py`)
+
+The chat agent combines an LLM (Ollama or OpenAI) with deterministic prefetch routing and MCP tool execution.
+
+```mermaid
+flowchart TD
+    U[User message] --> P{Agent mode}
+    P -->|prefetch default| Q[query_resolver + tool_router]
+    P -->|full| L[LLM decides tools]
+    Q --> R{Special handlers}
+    R -->|confirm| C[apply_workflow_confirm]
+    R -->|revert/restore| V[undo_transaction_by_id]
+    R -->|vnet template| T[vnet_template_executor]
+    R -->|workflow run| W[try_deterministic_workflow]
+    R -->|normal query| F[Prefetch tool calls]
+    F --> E[execute_tool via transaction_gateway]
+    L --> E
+    E --> FMT[formatters to markdown reply]
+    C --> E
+    W --> E
+    T --> E
+```
+
+### Agent modes
+
+| `CHAT_AGENT_MODE` | Behavior |
+|-------------------|----------|
+| `prefetch` (default) | Deterministic routing for lists, EQL, docs, workflows — fast, works with small Ollama models |
+| `full` | LLM selects all tools; use with capable models (`qwen2.5`, `llama3.1`, GPT-4) |
+
+### Local tools vs MCP tools
+
+The chat layer defines **local tools** (implemented in Python, not forwarded to MCP):
+
+- `list_eda_resources`, `get_eda_cr`, `list_eda_toponodes`
+- `query_eda_view`, `run_eda_eql`
+- `list_eda_transactions`, `get_eda_transaction_detail`
+- `list_eda_workflow_catalog`, `list_eda_workflow_runs`, `start_workflow`
+- `run_eda_prompt`, `read_eda_docs`, `lookup_eda_crd`
+- `create_vnet_template`
+
+`tool_router.py` normalizes LLM-emitted tool names (hyphens vs underscores, aliases) before execution.
+
+### Workflow lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> DryRun: run create-fabric
+    DryRun --> Pending: dryRun=true success
+    Pending --> Applied: user says confirm
+    Pending --> DryRun: user adjusts args
+    Applied --> Reverted: user says revert
+    Applied --> [*]
+    Reverted --> [*]
+```
+
+1. User runs a workflow prompt (e.g. `run create-fabric fabric_name=test`)
+2. Executor posts `trans-post-transaction` with `dryRun=true`
+3. Assistant prompts user to reply **confirm** to apply
+4. `try_apply_workflow_confirm` posts with `dryRun=false`
+5. User can **revert** or **restore** by transaction ID
+
+## Query Resolution (`query_resolver.py`)
+
+Natural-language queries are parsed into **prefetch plans** before the LLM runs:
+
+- **List queries** — "show vnets", "list interfaces" → `list_eda_resources` with resolved CR type
+- **Detail queries** — "tell me about vnet-1" → `get_eda_cr`
+- **Context queries** — "details of vnet-1" after a list → resolves name from prior assistant message
+- **Protocol-qualified interfaces** — "ospf interface state" → correct CR key (`ospfinterfacestate`)
+- **Ambiguous queries** — returns suggestions instead of guessing
+
+`cr_catalog.py` maintains the CR type registry with EQL paths and routing guide rows.
+
+## Service Templates
+
+`service_templates/virtualnetwork_template.py` builds `VirtualNetwork` CRs from a structured input form:
+
+- Profiles: L2-only, L3 with IRB, full stack
+- Hidden pool defaults (`evi-pool`, `vni-pool`, `tunnel-index-pool`)
+- Validation rules (name required, L3 needs IRB when BD + router)
+- Annotation `eda.nokia.com/template: virtualnetwork`
+
+`vnet_template_executor.py` integrates with the chat prefetch path (`plan_vnet_template_prefetch`).
+
+## Configuration Reference
 
 ### EDA connection
 
-| Variable | Description |
-|----------|-------------|
-| `EDA_HOST` | EDA API/UI base URL (e.g. `https://localhost:9443`) |
-| `EDA_VERIFY_SSL` | TLS verification (`false` for local dev) |
-| `EDA_TOKEN` | Short-lived bearer token (optional) |
-| `EDA_REFRESH_TOKEN` | Refresh token seed (optional) |
-| `EDA_MCP_CLIENT_ID` | Keycloak client ID for password grant |
-| `EDA_MCP_CLIENT_SECRET` | Keycloak client secret |
-| `EDA_MCP_USER` / `EDA_MCP_PASS` | Service account credentials |
-| `EDA_TOKEN_REFRESH_BUFFER_SECONDS` | Refresh before expiry (default 60) |
+See `.env.example` for all variables. Key settings:
+
+- `EDA_HOST`, `EDA_VERIFY_SSL`
+- Keycloak password grant or `EDA_TOKEN`
 
 ### Chat / LLM
 
-| Variable | Description |
-|----------|-------------|
-| `CHAT_PROVIDER` | `ollama` (default) or `openai` |
-| `CHAT_API_BASE` | LLM API base URL |
-| `CHAT_API_KEY` | API key (`ollama` for local) |
-| `CHAT_MODEL` | Model name |
-| `CHAT_AGENT_MODE` | `prefetch` or `full` |
-| `CHAT_ENABLE_WEB` | Enable web_search / fetch_url tools |
-| `CHAT_VERIFY_SSL` | SSL for external fetches |
-| `CHAT_MAX_TOOL_ROUNDS` | Max LLM tool iterations (default 12) |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CHAT_PROVIDER` | `ollama` | `ollama` or `openai` |
+| `CHAT_API_BASE` | `http://127.0.0.1:11434/v1` | LLM API base URL |
+| `CHAT_API_KEY` | `ollama` | API key (required for OpenAI) |
+| `CHAT_MODEL` | `llama3.2` | Model name |
+| `CHAT_ENABLE_WEB` | `true` | Allow web search tools |
+| `CHAT_VERIFY_SSL` | `true` | TLS for LLM API |
+| `CHAT_MAX_TOOL_ROUNDS` | `12` | Max tool-call iterations |
+| `CHAT_AGENT_MODE` | `prefetch` | `prefetch` or `full` |
 
-Copy `.env.example` to `.env` and adjust for your cluster.
+## CLI Entry Points
 
-## Deduplication and safety
+| Command | Module | Description |
+|---------|--------|-------------|
+| `eda-mcp` | `cli.py` | CLI for MCP operations |
+| `eda-mcp-web` | `web/app.py` | FastAPI web server |
 
-Two dedup layers prevent duplicate EDA transactions:
+## Dependencies
 
-1. **`transaction_gateway`** — 60s TTL cache + in-flight coalescing per normalized `tx_args` fingerprint; uses `call_tool_unvalidated` only
-2. **`/api/chat`** — 10s TTL cache + in-flight coalescing per message/workflow fingerprint (ignores `request_id`)
+| Package | Role |
+|---------|------|
+| `mcp` | MCP SDK (Streamable HTTP client) |
+| `httpx` | HTTP client for REST and auth |
+| `fastapi` / `uvicorn` | Web UI |
+| `python-dotenv` | `.env` loading |
+| `markdownify` | HTML to markdown for docs fetch |
 
-See [TESTING.md](TESTING.md) for regression tests (`test_double_post_fix`, `test_concurrent_dedup`).
+## Design Principles
 
-## Running the web UI
-
-```bash
-cd ~/Projects/eda-mcp-client
-uv sync --native-tls
-cp .env.example .env   # edit credentials
-uv run eda-mcp-web
-```
-
-Open http://127.0.0.1:8080
+1. **REST first, MCP fallback** — Transaction operations prefer Core REST APIs for parity with the EDA UI
+2. **Single post gateway** — All `trans-post-transaction` calls go through `transaction_gateway.post_transaction()`
+3. **Unvalidated MCP for writes** — Avoid SDK retry that creates duplicate transactions
+4. **Prefetch for reliability** — Deterministic routing reduces LLM hallucination of tool names
+5. **Short-lived sessions** — Each web request opens its own MCP connection via `with_client()`

@@ -1,0 +1,257 @@
+"""Execute EDA WorkflowDefinition CRs by creating their input resource."""
+from __future__ import annotations
+
+import re
+import time
+from typing import Any, Callable, Awaitable
+
+from eda_mcp_client.web.workflow_definitions import resolve_workflow_definition_name
+from eda_mcp_client.web.transaction_args import normalize_trans_post_transaction
+from eda_mcp_client.web.workflow_executor import (
+    ExecuteFn,
+    _err,
+    _transaction_id,
+    _transaction_detail_display,
+    build_failure_chat_response,
+)
+
+_GROUP_RE = re.compile(r"[^a-zA-Z0-9]")
+
+
+def _group_to_mcp(group: str) -> str:
+    return _GROUP_RE.sub("_", (group or "").strip().lower())
+
+
+def _rows(result: Any) -> list[dict[str, Any]]:
+    if not isinstance(result, dict):
+        return []
+    data = result.get("structuredContent") or result
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        return [r for r in data["data"] if isinstance(r, dict)]
+    return []
+
+
+def _wf_def_name(row: dict[str, Any]) -> str:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return str(row.get("name") or meta.get("name") or "")
+
+
+def _wf_def_namespace(row: dict[str, Any]) -> str:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return str(row.get(".namespace.name") or meta.get("namespace") or "eda-system")
+
+
+async def fetch_workflow_definition(
+    execute: ExecuteFn,
+    client: Any,
+    name: str,
+    *,
+    namespace: str | None = None,
+) -> dict[str, Any] | None:
+    rows = _rows(await execute(client, "list_eda_resources", {"resource_type": "workflowdefinition"}))
+    want = (name or "").strip().lower()
+    for row in rows:
+        if _wf_def_name(row).lower() == want:
+            if namespace and _wf_def_namespace(row) != namespace:
+                continue
+            return row
+    resolved = resolve_workflow_definition_name(name, rows)
+    if resolved:
+        for row in rows:
+            if _wf_def_name(row).lower() == resolved.lower():
+                return row
+    return None
+
+
+def build_workflow_input_cr(
+    wf_def: dict[str, Any],
+    user_args: dict[str, Any],
+) -> dict[str, Any]:
+    spec = wf_def.get("spec") if isinstance(wf_def.get("spec"), dict) else {}
+    flow = spec.get("flowDefinitionResource") if isinstance(spec.get("flowDefinitionResource"), dict) else {}
+    group = str(flow.get("group") or "")
+    version = str(flow.get("version") or "v1")
+    kind = str(flow.get("kind") or "")
+    if not group or not kind:
+        raise ValueError("WorkflowDefinition has no flowDefinitionResource")
+
+    def_name = _wf_def_name(wf_def)
+    ns_default = _wf_def_namespace(wf_def)
+    namespaced = bool(spec.get("namespaced", True))
+
+    meta_name = str(user_args.get("name") or user_args.get("metadata_name") or "").strip()
+    if not meta_name:
+        meta_name = f"{def_name}-{int(time.time())}"
+
+    meta_ns = str(user_args.get("namespace") or user_args.get("fabric_namespace") or ns_default).strip()
+    metadata: dict[str, Any] = {"name": meta_name}
+    if namespaced:
+        metadata["namespace"] = meta_ns
+
+    cr_spec: dict[str, Any] = {}
+    skip = {"name", "metadata_name", "namespace", "fabric_namespace", "dryrun"}
+    for key, val in user_args.items():
+        kl = str(key).lower()
+        if kl in skip or val is None or val == "":
+            continue
+        cr_spec[kl] = val
+
+    return {
+        "apiVersion": f"{group}/{version}",
+        "kind": kind,
+        "metadata": metadata,
+        "spec": cr_spec,
+    }
+
+
+async def start_workflow(
+    execute: ExecuteFn,
+    client: Any,
+    *,
+    definition_name: str,
+    user_args: dict[str, Any] | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Start an EDA WorkflowDefinition by creating its input CR via trans-post-transaction."""
+    trace: list[dict[str, Any]] = []
+    args = dict(user_args or {})
+
+    wf_def = await fetch_workflow_definition(execute, client, definition_name, namespace=args.get("namespace"))
+    if not wf_def:
+        return {
+            "ok": False,
+            "error": f"WorkflowDefinition `{definition_name}` not found",
+            "trace": trace,
+        }
+
+    try:
+        input_cr = build_workflow_input_cr(wf_def, args)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "trace": trace}
+
+    flow = (wf_def.get("spec") or {}).get("flowDefinitionResource") or {}
+    resolved_name = _wf_def_name(wf_def) or definition_name
+    kind = flow.get("kind") or "resource"
+    phase = "dry-run" if dry_run else "apply"
+    desc = f"Start workflow {resolved_name} ({kind}) {phase}"
+    tx_args, _ = normalize_trans_post_transaction({
+        "description": desc,
+        "dryRun": bool(dry_run),
+        "crs": [{"type": {"create": {"value": input_cr}}}],
+    })
+    tx_result = await execute(client, "trans-post-transaction", tx_args)
+    trace.append({
+        "name": "trans-post-transaction",
+        "arguments": tx_args,
+        "phase": "start-workflow",
+        "result": tx_result,
+        "error": _err(tx_result),
+    })
+    tx_err = _err(tx_result)
+    if isinstance(tx_result, dict) and (tx_result.get("isError") or tx_err):
+        return {
+            "ok": False,
+            "error": tx_err or "trans-post-transaction failed",
+            "trace": trace,
+            "transaction_id": _transaction_id(tx_result),
+            "input_cr": input_cr,
+            "workflow_definition": resolved_name,
+        }
+
+    tx_id = _transaction_id(tx_result)
+    if dry_run:
+        summary = (
+            f"Dry-run submitted for workflow **{resolved_name}** (creates `{kind}`)."
+            + (f" Transaction ID: **{tx_id}**." if tx_id else "")
+            + f"\n\nInput CR namespace: `{input_cr.get('metadata', {}).get('namespace', '—')}`."
+            + "\n\nReply **confirm** to apply or adjust args and start again."
+        )
+    else:
+        summary = (
+            f"Workflow **{resolved_name}** started (creates `{kind}`)."
+            + (f" Transaction ID: **{tx_id}**." if tx_id else "")
+        )
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "workflow_definition": resolved_name,
+        "input_cr": input_cr,
+        "transaction_id": tx_id,
+        "summary": summary,
+        "trace": trace,
+        "tx_args": tx_args,
+    }
+
+
+async def dry_run_workflow_definition(
+    execute: ExecuteFn,
+    client: Any,
+    *,
+    definition_name: str,
+    user_args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return await start_workflow(
+        execute, client, definition_name=definition_name, user_args=user_args, dry_run=True,
+    )
+
+
+async def try_start_workflow(
+    execute: ExecuteFn,
+    client: Any,
+    definition_name: str,
+    user_args: dict[str, Any] | None = None,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any] | None:
+    """Return chat payload for start_workflow / start-workflow tool."""
+    name = (definition_name or "").strip()
+    if not name:
+        return None
+
+    outcome = await start_workflow(
+        execute, client, definition_name=name, user_args=user_args or {}, dry_run=dry_run,
+    )
+    trace = outcome.get("trace") or []
+    tool_label = "start_workflow"
+    if not outcome.get("ok"):
+        return await build_failure_chat_response(
+            client,
+            title=f"Could not start workflow `{name}`.",
+            outcome=outcome,
+            tools=[tool_label, "trans-post-transaction"],
+            phase="start-workflow",
+            reasoning=f"Start WorkflowDefinition {name}",
+        )
+
+    tx_display = await _transaction_detail_display(client, outcome.get("transaction_id"))
+    formatted = [tx_display] if tx_display else []
+    reply = outcome["summary"]
+    if tx_display and tx_display.get("summary"):
+        reply += f"\n\n**Transaction detail:** {tx_display['summary']}"
+    payload: dict[str, Any] = {
+        "reply": reply,
+        "reply_raw": "",
+        "tool_trace": trace,
+        "reasoning_trace": [{"round": 0, "content": outcome["summary"], "tools": [tool_label]}],
+        "agent_steps": [{"round": 0, "phase": "start-workflow", "reasoning": outcome["summary"], "tools_planned": [tool_label]}],
+        "formatted_tables": formatted,
+        "transaction_detail": tx_display,
+        "executor": True,
+    }
+    if outcome.get("dry_run"):
+        payload["workflow_pending"] = {
+            "prompt": f"workflow:{outcome.get('workflow_definition', name)}",
+            "workflow_definition": outcome.get("workflow_definition", name),
+            "tx_args": outcome.get("tx_args"),
+        }
+    return payload
+
+
+async def try_run_workflow_definition(
+    execute: ExecuteFn,
+    client: Any,
+    definition_name: str,
+    user_args: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Backward-compatible alias for try_start_workflow."""
+    return await try_start_workflow(execute, client, definition_name, user_args, dry_run=True)
