@@ -32,6 +32,12 @@ def docs_url_for_cr(cr: CRDefinition) -> str:
 # topic key -> path under DOCS_BASE_URL (no leading slash)
 DOC_TOPICS: dict[str, str] = {
     "user-guide": "user-guide/",
+    "administration": "user-guide/administration/platform-operations/",
+    "admin-guide": "user-guide/administration/platform-operations/",
+    "admin": "user-guide/administration/platform-operations/",
+    "platform-operations": "user-guide/administration/platform-operations/",
+    "backup-and-restore": "user-guide/administration/backup-and-restore/",
+    "certificate-management": "user-guide/administration/certificate-management/",
     "overview": "user-guide/",
     "resources": "user-guide/resources/",
     "eql": "user-guide/eda-query-language/",
@@ -119,6 +125,14 @@ DOC_TOPIC_ALIASES: tuple[tuple[str, str], ...] = (
     ("virtual network", "virtualnetwork"),
     ("bridge domain", "bridgedomain"),
     ("bridgedomain", "bridgedomain"),
+    ("build a fabric", "fabric"),
+    ("create a fabric", "fabric"),
+    ("deploy a fabric", "fabric"),
+    ("fabric architecture", "fabric"),
+    ("fabric structure", "fabric"),
+    ("fabric looks", "fabric"),
+    ("fabric look", "fabric"),
+    ("how fabric", "fabric"),
     ("fabric", "fabric"),
 )
 
@@ -165,8 +179,15 @@ def _match_user_guide_section(query: str) -> str | None:
 
 
 _DOCS_QUERY_HINTS = re.compile(
-    r"\b(how\s+(?:does|do|to)|what\s+is|what\s+are|explain|documentation|user\s+guide|"
-    r"docs\.eda\.dev|tell\s+me\s+about|describe)\b",
+    r"\b(how\s+(?:does|do|to|you|can|would)|what\s+is|what\s+are|what\s+does|explain|"
+    r"documentation|user\s+guide|docs\.eda\.dev|tell\s+me\s+about|describe|"
+    r"how\s+(?:a|an|the)\s+\w+\s+(?:look|work|function))\b",
+    re.I,
+)
+
+# Common verbs in docs-style questions — not CR instance names
+_DOCS_VERB_HINTS = re.compile(
+    r"\b(build|create|deploy|provision|look|looks|structure|architecture|overview|work|works|setup|set\s+up)\b",
     re.I,
 )
 
@@ -194,6 +215,11 @@ def match_docs_topic(query: str) -> str | None:
     if not query:
         return None
     q = query.lower()
+    if "fabric" in q:
+        if any(w in q for w in ("look", "looks", "appearance", "structure", "architecture", "overview", "model")):
+            return "fabric"
+        if any(w in q for w in ("build", "create", "deploy", "provision", "set up", "setup")):
+            return "fabric"
     if "docs.eda.dev" in q:
         m = re.search(r"docs\.eda\.dev/(?:\d+\.\d+/)?([a-z0-9./-]+)", q)
         if m:
@@ -219,11 +245,20 @@ def is_docs_query(query: str) -> bool:
     q = query.lower()
     if "docs.eda.dev" in q:
         return True
-    if _DOCS_QUERY_HINTS.search(q) and (match_docs_topic(query) or _match_user_guide_section(query)):
+    topic = match_docs_topic(query) or _match_user_guide_section(query)
+    if _DOCS_QUERY_HINTS.search(q) and topic:
+        return True
+    if _DOCS_VERB_HINTS.search(q) and topic and re.search(
+        r"\b(?:how|what|explain|describe|tell|show)\b", q, re.I
+    ):
         return True
     if any(p in q for p in ("how does eql", "how eql", "what is eql", "explain eql")):
         return True
     if "eda docs" in q or "eda documentation" in q:
+        return True
+    if re.search(r"\bin\s+eda\b", q) and topic and re.search(
+        r"\b(?:how|what|explain|describe|tell)\b", q, re.I
+    ):
         return True
     return False
 

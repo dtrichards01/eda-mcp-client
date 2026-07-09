@@ -8,6 +8,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -41,6 +42,16 @@ def _token_url(host: str) -> str:
         f"{host}/core/httpproxy/v1/keycloak/realms/eda/"
         "protocol/openid-connect/token"
     )
+
+
+def decode_jwt_payload(token: str) -> dict[str, Any]:
+    """Decode JWT payload without signature verification (claims for display/RBAC)."""
+    try:
+        payload_b64 = token.split(".")[1]
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload_b64))
+    except (IndexError, ValueError, json.JSONDecodeError):
+        return {}
 
 
 def _jwt_expires_at(token: str) -> float | None:

@@ -12,8 +12,8 @@ import httpx
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,11 +22,29 @@ from eda_mcp_client.transactions import get_transaction_detail, list_transaction
 from eda_mcp_client.web.chat import ChatConfig, format_error, run_chat
 from eda_mcp_client.web.workflow_executor import undo_transaction_by_id
 from eda_mcp_client.web.session import with_client
+from eda_mcp_client.web import auth_session
+from eda_mcp_client.web.request_context import bind_request, reset_request
 
 load_dotenv()
 
 app = FastAPI(title="EDA MCP Client", version="0.1.0")
-STATIC_DIR = __import__("pathlib").Path(__file__).parent / "static"
+
+@app.middleware("http")
+async def bind_http_request(request: Request, call_next):
+    token = bind_request(request)
+    try:
+        if auth_session.web_auth_enabled() and request.url.path.startswith("/api/"):
+            if not request.url.path.startswith("/api/auth/") and request.url.path != "/api/status":
+                if auth_session.get_session(request) is None:
+                    return JSONResponse(status_code=401, content={"detail": "Login required"})
+        return await call_next(request)
+    finally:
+        reset_request(token)
+
+
+from eda_mcp_client.paths import static_dir
+
+STATIC_DIR = static_dir()
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -44,30 +62,65 @@ class GetPromptRequest(BaseModel):
     arguments: dict[str, str] = Field(default_factory=dict)
 
 
+class FormatToolRequest(BaseModel):
+    name: str
+    result: dict[str, Any] = Field(default_factory=dict)
+
+
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/api/status")
-async def status() -> dict[str, Any]:
+async def status(request: Request) -> dict[str, Any]:
     config = load_auth_config()
+    auth = auth_session.auth_config_payload(request)
+    if auth.get("auth_enabled") and not auth.get("logged_in"):
+        return {
+            "connected": False,
+            "host": config.host,
+            "error": "Login required",
+            "auth": auth,
+        }
     try:
         tools = await with_client(lambda c: c.list_tools())
         return {
             "connected": True,
             "host": config.host,
-            "user": config.username or "(EDA_TOKEN)",
+            "user": (auth.get("user") or {}).get("username") or config.username or "(EDA_TOKEN)",
             "tool_count": len(tools),
             "auto_refresh": bool(config.client_id and config.username),
+            "auth": auth,
         }
     except Exception as exc:  # noqa: BLE001
         return {
             "connected": False,
             "host": config.host,
             "error": str(exc),
+            "auth": auth,
         }
 
+
+
+
+@app.get("/api/cr-catalog")
+async def cr_catalog_api() -> dict[str, Any]:
+    """All EDA custom resource types for tool form dropdowns."""
+    from eda_mcp_client.web.cr_catalog import CR_CATALOG
+
+    types = [
+        {
+            "key": cr.key,
+            "label": cr.label,
+            "group": cr.group,
+            "version": cr.version,
+            "kind": cr.kind,
+            "category": cr.group.removesuffix("_eda_nokia_com").replace("_", " "),
+        }
+        for cr in CR_CATALOG
+    ]
+    return {"types": types, "count": len(types)}
 
 @app.get("/api/tools")
 async def list_tools() -> list[dict[str, Any]]:
@@ -92,29 +145,41 @@ async def call_tool(body: CallToolRequest) -> dict[str, Any]:
     return _tool_result_payload(result)
 
 def _tool_result_payload(result) -> dict[str, Any]:
-    content: list[dict[str, Any]] = []
-    for block in result.content:
-        if hasattr(block, "text"):
-            content.append({"type": "text", "text": block.text})
-        else:
-            content.append({"type": type(block).__name__, "value": str(block)})
+    from eda_mcp_client.web.tool_results import tool_result_payload
 
-    structured = result.structuredContent
-    if structured is None and content:
-        for block in content:
-            if block.get("type") == "text":
-                try:
-                    structured = json.loads(block["text"])
-                    break
-                except json.JSONDecodeError:
-                    pass
+    return tool_result_payload(result)
 
-    return {
-        "isError": result.isError,
-        "content": content,
-        "structuredContent": structured,
-    }
 
+
+
+@app.post("/api/tools/format")
+async def format_tool_result(body: FormatToolRequest) -> dict[str, Any]:
+    from eda_mcp_client.web.formatters import format_tool_display
+
+    return format_tool_display(body.name, body.result)
+
+
+@app.get("/api/namespaces")
+async def list_namespaces_api() -> dict[str, Any]:
+    """List EDA namespaces for EQL form dropdown."""
+    from eda_mcp_client.web.eql_namespace import NAMESPACES_EQL
+    from eda_mcp_client.web.tool_results import rows_from_tool_result
+
+    try:
+        result = await with_client(lambda c: c.call_tool("eql", {"eql": NAMESPACES_EQL}))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    payload = _tool_result_payload(result)
+    rows = rows_from_tool_result(payload)
+    names: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        name = str(row.get("name") or (row.get("metadata") or {}).get("name") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    names.sort()
+    return {"namespaces": names, "count": len(names)}
 
 @app.get("/api/transactions")
 async def list_transactions_api() -> dict[str, Any]:
@@ -205,28 +270,135 @@ async def list_resources() -> dict[str, Any]:
     }
 
 
-@app.post("/api/resources/read")
-async def read_resource(body: ReadResourceRequest) -> dict[str, Any]:
-    try:
-        result = await with_client(lambda c: c.read_resource(body.uri))
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+
+@app.get("/api/local-resources")
+async def list_local_resources_api() -> dict[str, Any]:
+    from eda_mcp_client.web.local_resources import list_local_resources
+
+    items = list_local_resources()
+    return {"resources": items, "count": len(items)}
+
+
+def _verify_ssl_for_docs() -> bool:
+    try:
+        from eda_mcp_client.web.chat import ChatConfig
+
+        cfg = ChatConfig.load()
+        if cfg is not None:
+            return cfg.verify_ssl
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+async def _read_docs_topic(topic: str, *, uri: str | None = None) -> dict[str, Any]:
+    from eda_mcp_client.web.eda_docs import (
+        docs_url_for_topic,
+        fetch_eda_docs_markdown,
+        format_docs_result,
+    )
+
+    verify_ssl = _verify_ssl_for_docs()
+    url = docs_url_for_topic(topic)
+    text = await fetch_eda_docs_markdown(url, verify_ssl=verify_ssl)
+    payload = format_docs_result(topic, url, text)
+    return {
+        "uri": uri or f"local://docs/{topic}",
+        "title": payload["title"],
+        "summary": payload["summary"],
+        "markdown": payload["markdown"],
+        "url": url,
+        "topic": topic,
+        "mimeType": "text/markdown",
+        "contents": [{"uri": url, "mimeType": "text/markdown", "text": text}],
+    }
+
+
+async def _read_http_resource(url: str) -> dict[str, Any]:
+    from eda_mcp_client.web.eda_docs import fetch_eda_docs_markdown, format_docs_result
+
+    verify_ssl = _verify_ssl_for_docs()
+    text = await fetch_eda_docs_markdown(url, verify_ssl=verify_ssl)
+    topic = url.rstrip("/").split("/")[-1] or "page"
+    payload = format_docs_result(topic, url, text)
+    return {
+        "uri": url,
+        "title": payload["title"],
+        "summary": payload["summary"],
+        "markdown": payload["markdown"],
+        "url": url,
+        "mimeType": "text/markdown",
+        "contents": [{"uri": url, "mimeType": "text/markdown", "text": text}],
+    }
+
+
+def _mcp_resource_payload(result, *, uri: str) -> dict[str, Any]:
     contents: list[dict[str, Any]] = []
+    markdown: str | None = None
     for block in result.contents:
         if hasattr(block, "text"):
-            contents.append({
+            entry = {
                 "uri": str(block.uri),
                 "mimeType": block.mimeType,
                 "text": block.text,
-            })
+            }
+            contents.append(entry)
+            mime = (block.mimeType or "").lower()
+            if markdown is None and block.text:
+                if "markdown" in mime:
+                    markdown = block.text
+                elif "html" in mime:
+                    from eda_mcp_client.web.eda_docs import html_to_markdown
+
+                    markdown = html_to_markdown(block.text)
+                elif "text" in mime or not mime:
+                    markdown = block.text
         elif hasattr(block, "blob"):
             contents.append({
                 "uri": str(block.uri),
                 "mimeType": block.mimeType,
                 "blobLength": len(block.blob),
             })
-    return {"contents": contents}
+    payload: dict[str, Any] = {"uri": uri, "contents": contents}
+    if markdown:
+        payload["markdown"] = markdown
+        payload["mimeType"] = "text/markdown"
+    return payload
+
+@app.post("/api/resources/read")
+async def read_resource(body: ReadResourceRequest) -> dict[str, Any]:
+    from eda_mcp_client.web.local_resources import topic_from_uri
+
+    uri = (body.uri or "").strip()
+    if not uri:
+        raise HTTPException(status_code=400, detail="URI required")
+
+    if uri.startswith("http://") or uri.startswith("https://"):
+        try:
+            return await _read_http_resource(uri)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    topic = topic_from_uri(uri)
+    if topic is not None:
+        try:
+            return await _read_docs_topic(topic, uri=uri)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    try:
+        result = await with_client(lambda c: c.read_resource(uri))
+    except Exception as exc:  # noqa: BLE001
+        fallback = topic_from_uri(uri)
+        if fallback:
+            try:
+                return await _read_docs_topic(fallback, uri=uri)
+            except Exception:
+                pass
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return _mcp_resource_payload(result, uri=uri)
 
 
 class VnetTemplateBody(BaseModel):
@@ -239,21 +411,75 @@ class VnetTemplateBody(BaseModel):
     namespace: str | None = None
 
 
+
+
+@app.get("/api/templates/virtualnetwork/options")
+async def vnet_template_options(kind: str, namespace: str = "") -> dict[str, Any]:
+    """List Filter, IngressPolicy, or EgressPolicy CR names for VirtualNetwork template dropdowns."""
+    from eda_mcp_client.web.cr_catalog import CR_CATALOG
+    from eda_mcp_client.web.tool_results import rows_from_tool_result
+
+    kind_l = (kind or "").strip().lower()
+    if kind_l == "filter":
+        cr = next(c for c in CR_CATALOG if c.key == "filter")
+    elif kind_l in ("qos", "ingresspolicy", "ingress-policy"):
+        cr = next(c for c in CR_CATALOG if c.key == "ingresspolicy")
+    elif kind_l in ("egress_qos", "egresspolicy", "egress-policy"):
+        cr = next(c for c in CR_CATALOG if c.key == "egresspolicy")
+    else:
+        raise HTTPException(status_code=400, detail="kind must be filter, qos, or egress_qos")
+
+    ns = (namespace or "").strip()
+
+    try:
+        result = await with_client(lambda c: c.call_tool("list-eda-resources", cr.list_args("all")))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    payload = _tool_result_payload(result)
+    rows = rows_from_tool_result(payload)
+    names: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        row_ns = str(
+            row.get(".namespace.name")
+            or (row.get("metadata") or {}).get("namespace")
+            or ""
+        ).strip()
+        if ns and row_ns and row_ns != ns:
+            continue
+        name = str(row.get("name") or (row.get("metadata") or {}).get("name") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    names.sort()
+    return {"kind": kind_l, "namespace": ns or None, "options": names, "count": len(names)}
+
 @app.get("/api/templates/virtualnetwork")
-async def api_vnet_template_schema():
+async def api_vnet_template_schema(request: Request):
+    from eda_mcp_client.web.field_policy import annotate_schema, get_request_groups
     from eda_mcp_client.web.service_templates.virtualnetwork_template import template_schema
-    return template_schema()
+
+    schema = template_schema()
+    groups = get_request_groups(request)
+    return annotate_schema("virtualnetwork", schema, groups)
 
 
 @app.post("/api/templates/virtualnetwork/preview")
-async def preview_vnet_template(body: VnetTemplateBody) -> dict[str, Any]:
+async def preview_vnet_template(request: Request, body: VnetTemplateBody) -> dict[str, Any]:
     from eda_mcp_client.web.service_templates.virtualnetwork_template import (
         build_virtualnetwork_cr,
         template_input_from_args,
         validate_vnet_template,
     )
 
-    args = body.model_dump(exclude_none=True)
+    from eda_mcp_client.web.field_policy import enforce_writable_args_http, get_request_groups
+
+    args = enforce_writable_args_http(
+        "virtualnetwork",
+        body.model_dump(exclude_none=True),
+        get_request_groups(request),
+    )
     inp = template_input_from_args(args)
     errors = validate_vnet_template(inp)
     if errors:
@@ -266,13 +492,19 @@ async def preview_vnet_template(body: VnetTemplateBody) -> dict[str, Any]:
 
 
 @app.post("/api/templates/virtualnetwork/dry-run")
-async def dry_run_vnet_template_api(body: VnetTemplateBody) -> dict[str, Any]:
+async def dry_run_vnet_template_api(request: Request, body: VnetTemplateBody) -> dict[str, Any]:
     from eda_mcp_client.web.chat import ChatConfig, execute_tool
     from eda_mcp_client.web.service_templates.vnet_template_executor import try_vnet_template_from_args
 
     config = ChatConfig.load()
     verify_ssl = config.verify_ssl if config else True
-    args = body.model_dump(exclude_none=True)
+    from eda_mcp_client.web.field_policy import enforce_writable_args_http, get_request_groups
+
+    args = enforce_writable_args_http(
+        "virtualnetwork",
+        body.model_dump(exclude_none=True),
+        get_request_groups(request),
+    )
 
     async def _run(client):
         async def _exec(c, tool_name: str, tool_args: dict[str, Any]):
@@ -420,6 +652,65 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+# --- Human login (Keycloak via EDA httpproxy) ---
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+@app.get("/api/auth/config")
+async def auth_config(request: Request) -> dict[str, Any]:
+    return auth_session.auth_config_payload(request)
+
+
+@app.get("/api/auth/login")
+async def auth_login() -> RedirectResponse:
+    config = load_auth_config()
+    return RedirectResponse(auth_session.build_authorize_url(config), status_code=302)
+
+
+@app.get("/api/auth/callback")
+async def auth_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+) -> RedirectResponse:
+    if error:
+        raise HTTPException(status_code=400, detail=f"Keycloak login failed: {error}")
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing code or state")
+    config = load_auth_config()
+    session = await auth_session.exchange_code(config, code, state)
+    response = RedirectResponse("/", status_code=302)
+    auth_session.attach_session_cookie(response, session)
+    return response
+
+
+@app.post("/api/auth/login")
+async def auth_login_password(body: LoginBody, response: Response) -> dict[str, Any]:
+    if auth_session.web_login_mode() != "password":
+        raise HTTPException(
+            status_code=404,
+            detail="Password login disabled. Use Sign in with Keycloak.",
+        )
+    config = load_auth_config()
+    session = await auth_session.login_with_password(config, body.username, body.password)
+    auth_session.attach_session_cookie(response, session)
+    return {"ok": True, "user": auth_session.session_public_view(session)}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    auth_session.clear_session_cookie(response, request)
+    return {"ok": True}
+
+
 
 class ChatMessage(BaseModel):
     role: str

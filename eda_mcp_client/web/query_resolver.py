@@ -16,6 +16,7 @@ class Suggestion:
     resource_type: str
     label: str
     hint: str
+    command: str = ""
 
 
 @dataclass
@@ -119,12 +120,12 @@ def _interface_suggestions(q: str) -> list[Suggestion]:
 
 def format_suggestions_markdown(suggestions: list[Suggestion], preamble: str = "") -> str:
     lines = [preamble] if preamble else []
-    lines.append("I found several possible resource types. Try one of these:")
+    if not preamble:
+        lines.append("I couldn't run that query directly. Try one of these:")
     for s in suggestions:
-        lines.append(f"- **{s.label}** — ask: `show {s.hint}` or use `resource_type={s.resource_type}`")
+        cmd = s.command or f"show {s.hint}"
+        lines.append(f"- **{s.label}** ? `{cmd}`")
     return "\n".join(lines)
-
-
 
 
 def _match_cr_token(query: str) -> "CRDefinition | None":
@@ -169,13 +170,42 @@ _DETAIL_NAME_PATTERNS = (
     re.compile(r"\bdetail(?:s)?\s+of\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
     re.compile(r"\bshow\s+detail(?:s)?\s+(?:for\s+)?([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
     re.compile(r"\b(?:info|information)\s+(?:about|on|for)\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
-    re.compile(r"\b(?:describe|show)\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
+    re.compile(r"\b(?:describe|show)\s+(?!all\b|every\b)([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
     re.compile(r"\btell\s+me\s+more\s+about\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
     re.compile(r"\b(?:what\s+about|more\s+on|more\s+about|drill\s+(?:into|down\s+on))\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
-    re.compile(r"\bget\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
+    re.compile(r"\bget\s+(?!all\b|every\b)([a-zA-Z][a-zA-Z0-9_.-]+)\b", re.I),
 )
 
 
+
+
+_POSSESSIVE_SUFFIX_RE = re.compile(r"['\u2019]s$", re.I)
+
+
+
+_LIST_ALL_PREFIX_RE = re.compile(r"^(?:all|every)\s+", re.I)
+_LIST_ALL_QUANTIFIER = frozenset({"all", "every"})
+
+
+def _strip_list_all_prefix(remainder: str) -> str:
+    """Drop leading all/every from list remainder: all vnets -> vnets."""
+    return _LIST_ALL_PREFIX_RE.sub("", (remainder or "").strip())
+
+
+def _is_list_all_query(query: str) -> bool:
+    """True for show/list/get all <resource> style queries."""
+    return bool(re.search(
+        r"\b(?:list|show|display|get|fetch)\s+(?:all|every)\s+\S",
+        (query or "").strip(),
+        re.I,
+    ))
+
+def _normalize_list_remainder(remainder: str) -> str:
+    """Normalize trailing possessives/punctuation: vnet's -> vnets."""
+    r = (remainder or "").strip().lower().rstrip("?.!")
+    if _POSSESSIVE_SUFFIX_RE.search(r):
+        return _POSSESSIVE_SUFFIX_RE.sub("s", r)
+    return r
 
 
 def _list_remainder(query: str) -> str | None:
@@ -183,7 +213,7 @@ def _list_remainder(query: str) -> str | None:
     m = re.search(r"\b(?:list|show|display|get|fetch|all|every)\s+(.+)$", (query or "").strip(), re.I)
     if not m:
         return None
-    return m.group(1).strip().lower()
+    return _normalize_list_remainder(m.group(1))
 
 
 def _is_cr_type_token(name: str, cr: "CRDefinition") -> bool:
@@ -196,8 +226,6 @@ def _is_cr_type_token(name: str, cr: "CRDefinition") -> bool:
     tokens.update(f"{a}s" for a in cr.aliases)
     tokens.update(f"{a}es" for a in cr.aliases if a.endswith("y"))
     tokens.update({cr.key.lower() + "s", cr.kind.lower() + "s"})
-    extras = ("vnets", "vnet", "fabrics", "fabric", "virtual", "networks", "network")
-    tokens.update(extras)
     if n in tokens:
         return True
     if n.endswith("s") and n[:-1] in tokens:
@@ -209,11 +237,10 @@ def _is_cr_type_token(name: str, cr: "CRDefinition") -> bool:
 
 def _list_query_targets_type(query: str, cr: "CRDefinition") -> bool:
     """True when a list/show query names the CR type itself (show vnets, show virtual networks)."""
-    remainder = _list_remainder(query)
+    remainder = _strip_list_all_prefix(_list_remainder(query) or "")
     if not remainder:
         return False
     alias_set = {a.lower() for a in cr.aliases + (cr.key, cr.kind, cr.label.lower())}
-    alias_set.update("vnets", "vnet", "virtual", "networks", "network")
     if remainder in alias_set:
         return True
     if remainder.endswith("s") and remainder[:-1] in alias_set:
@@ -225,7 +252,7 @@ def _list_query_targets_type(query: str, cr: "CRDefinition") -> bool:
 
 def _extract_detail_name(query: str) -> str | None:
     """Pull instance name from detail-style phrasing."""
-    skip = {"detail", "details", "for", "show", "the", "a", "an", "me"}
+    skip = {"detail", "details", "for", "show", "the", "a", "an", "me", "all", "every"}
     for pat in _DETAIL_NAME_PATTERNS:
         m = pat.search(query or "")
         if m:
@@ -234,6 +261,18 @@ def _extract_detail_name(query: str) -> str | None:
                 return name
     filters = parse_query_filters(query)
     return filters.name
+
+
+
+
+def _looks_like_detail_followup(query: str) -> bool:
+    """True when the user is following up on a named resource, not a general question."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if _DETAIL_HINTS.search(q):
+        return True
+    return bool(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{1,62}", q))
 
 
 def _cr_from_assistant_context(prior_messages: list[dict] | None) -> "CRDefinition | None":
@@ -298,8 +337,9 @@ def _extract_resource_name(query: str, cr: "CRDefinition") -> str | None:
         m = re.search(rf"\b{re.escape(token)}\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", query, re.I)
         if m:
             cand = m.group(1)
-            if cand.lower() not in alias_set and cand.lower() not in ("named", "called", "details", "detail"):
-                return cand
+            if cand.lower() not in alias_set and cand.lower() not in _POST_CR_STOPWORDS:
+                if _looks_like_instance_name(cand):
+                    return cand
     filters = parse_query_filters(query)
     if filters.name and filters.name.lower() not in alias_set:
         return filters.name
@@ -313,6 +353,13 @@ def _extract_resource_name(query: str, cr: "CRDefinition") -> str | None:
     return None
 
 
+_POST_CR_STOPWORDS = frozenset({
+    "in", "on", "at", "to", "for", "with", "from", "by", "of", "the", "a", "an",
+    "looks", "look", "work", "works", "build", "create", "deploy", "is", "are",
+    "eda", "nokia", "you", "how", "what", "when", "where", "why", "explain",
+    "describe", "about", "like", "named", "called", "details", "detail",
+})
+
 _WORKFLOW_CONFIRM_WORDS = frozenset({"confirm", "yes", "apply", "commit", "ok", "proceed"})
 
 
@@ -324,6 +371,9 @@ def plan_detail_query(query: str) -> PrefetchPlan | None:
     """Prefetch get_eda_cr when query names a specific resource instance."""
     if not query:
         return None
+    from eda_mcp_client.web.eda_docs import is_docs_query
+    if is_docs_query(query):
+        return None
     if _is_workflow_confirm(query):
         return None
     # EQL field views take precedence
@@ -334,6 +384,8 @@ def plan_detail_query(query: str) -> PrefetchPlan | None:
         return None
     name = _extract_resource_name(query, cr)
     if not name:
+        return None
+    if name.lower() in _LIST_ALL_QUANTIFIER:
         return None
     # List-all queries: "show vnets", "show virtual networks", "show fabrics"
     if _is_list_query(query):
@@ -406,9 +458,12 @@ def plan_detail_with_context(query: str, prior_messages: list[dict] | None) -> P
     qstrip = (query or "").strip()
     if is_workflow_confirm_query(qstrip) and find_pending_workflow_from_messages(prior_messages or []):
         return None
+    from eda_mcp_client.web.workflow_executor import parse_transaction_undo_command
+
+    if parse_transaction_undo_command(qstrip):
+        return None
     if is_workflow_undo_query(qstrip) and find_applied_workflow_from_messages(prior_messages or []):
         return None
-
     plan = plan_detail_query(query)
     if plan:
         for tc in plan.tool_calls:
@@ -418,6 +473,8 @@ def plan_detail_with_context(query: str, prior_messages: list[dict] | None) -> P
                     args["name"] = _canonical_name_from_prior(str(args["name"]), prior_messages)
         return plan
     q = query or ""
+    if not _looks_like_detail_followup(q):
+        return None
     name = _extract_detail_name(q)
     stripped = q.strip()
     if not name and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{1,62}", stripped):
@@ -443,6 +500,152 @@ def plan_detail_with_context(query: str, prior_messages: list[dict] | None) -> P
 
 
 
+
+WORKFLOW_WRITE_TOOLS = frozenset({
+    "trans-post-transaction",
+    "start_workflow",
+    "run_eda_workflow_definition",
+    "run_eda_prompt",
+    "create_vnet_template",
+    "rotate-node-certificate",
+    "get-custom-resource-schema",
+})
+
+_TRANSACTION_VALIDATION_MARKERS = (
+    "trans-post-transaction requires",
+    "crs must be a non-empty array",
+    "missing:",
+)
+
+
+def is_transaction_validation_error(error: str | BaseException) -> bool:
+    """True when trans-post-transaction failed argument validation (not MCP/cluster errors)."""
+    text = error if isinstance(error, str) else str(error)
+    low = text.lower()
+    return any(m in low for m in _TRANSACTION_VALIDATION_MARKERS) or (
+        "trans-post-transaction" in low and "requires" in low and "crs" in low
+    )
+
+
+def is_intentional_workflow_query(query: str, prior_messages: list[dict] | None = None) -> bool:
+    """True when the user explicitly asked for a workflow write/dry-run/confirm path."""
+    from eda_mcp_client.web.prompt_tools import (
+        normalize_run_query,
+        plan_prompt_prefetch,
+        plan_vnet_template_prefetch,
+    )
+    from eda_mcp_client.web.workflow_executor import (
+        find_pending_workflow_from_messages,
+        is_workflow_confirm_query,
+        is_workflow_undo_query,
+        parse_transaction_undo_command,
+    )
+
+    qn = normalize_run_query((query or "").strip())
+    if not qn:
+        return False
+    if (
+        is_workflow_confirm_query(qn)
+        or is_workflow_undo_query(qn)
+        or parse_transaction_undo_command(qn)
+        or plan_prompt_prefetch(qn)
+        or plan_vnet_template_prefetch(qn)
+    ):
+        return True
+    prior = prior_messages or []
+    if prior and find_pending_workflow_from_messages(prior) and is_workflow_confirm_query(qn):
+        return True
+    return False
+
+
+def is_non_eda_query(query: str) -> bool:
+    """True when the query has no EDA operation signals (no regex whack-a-mole)."""
+    return not is_eda_query(query)
+
+
+def should_route_general_chat(
+    query: str,
+    prior_messages: list[dict] | None,
+    prefetch_calls: list[dict],
+    *,
+    workflow_agent: bool = False,
+) -> bool:
+    """Default to general LLM chat when nothing deterministic matched."""
+    if workflow_agent:
+        return False
+    if is_intentional_workflow_query(query, prior_messages):
+        return False
+    # No direct EDA intent in the query itself — general chat even if prior context misfired
+    if not is_eda_query(query, None):
+        return True
+    if prefetch_calls:
+        return False
+    return not is_eda_query(query, prior_messages)
+
+
+_EDA_KEYWORD_RE = re.compile(
+    r"\b(?:eda|fabric|fabrics|vnet|vnets|virtualnetwork|virtual\s+network|toponode|topolink|"
+    r"workflow|namespace|eql|bridgedomain|router|interface|interfaces|isl|alarm|deviation|"
+    r"deploy-fabric|create-fabric|mcp\s+prompt|workflowdefinition|transaction|txn)\b",
+    re.I,
+)
+
+
+def is_eda_query(query: str, prior_messages: list[dict] | None = None) -> bool:
+    """True when the query should use EDA tools, prefetch, or workflow paths."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    from eda_mcp_client.web.prompt_tools import (
+        normalize_run_query,
+        plan_prompt_prefetch,
+        plan_vnet_template_prefetch,
+        plan_workflow_catalog_prefetch,
+    )
+    from eda_mcp_client.web.knowledge_router import is_knowledge_query
+    from eda_mcp_client.web.tool_router import is_workflow_runs_query
+    from eda_mcp_client.web.workflow_executor import (
+        is_workflow_confirm_query,
+        is_workflow_undo_query,
+        parse_transaction_undo_command,
+    )
+
+    qn = normalize_run_query(q)
+    if (
+        is_workflow_confirm_query(qn)
+        or is_workflow_undo_query(qn)
+        or parse_transaction_undo_command(qn)
+        or plan_prompt_prefetch(qn)
+        or plan_vnet_template_prefetch(qn)
+        or plan_workflow_catalog_prefetch(qn)
+        or is_knowledge_query(qn)
+        or is_workflow_runs_query(qn)
+    ):
+        return True
+
+    if plan_list_query(qn) or plan_detail_query(qn):
+        return True
+    if plan_detail_with_context(qn, prior_messages) or plan_combine_from_context(qn, prior_messages):
+        return True
+
+    ql = qn.lower()
+    if ql.startswith(".namespace"):
+        return True
+    if "transaction" in ql and any(w in ql for w in ("list", "show", "recent", "failed", "all")):
+        return True
+    if _EDA_KEYWORD_RE.search(ql):
+        return True
+    if re.search(r"\b(?:list|show|get|run|create|deploy|start)\s+\w", ql):
+        if match_cr_from_query(qn) or _match_cr_token(qn):
+            return True
+    return False
+
+
+def needs_workflow_write_tools(query: str, prior_messages: list[dict] | None = None) -> bool:
+    """True when workflow write tools (trans-post-transaction, etc.) may be invoked."""
+    return is_intentional_workflow_query(query, prior_messages)
+
+
 def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> list[dict]:
     """Run context-aware planners; always return a list of tool call dicts."""
     from eda_mcp_client.web.prompt_tools import normalize_run_query, plan_prompt_prefetch
@@ -454,6 +657,10 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
     prompt_calls = plan_prompt_prefetch(query)
     if prompt_calls:
         return prompt_calls
+    from eda_mcp_client.web.knowledge_router import auto_knowledge_tool_calls
+    knowledge_calls = auto_knowledge_tool_calls(query)
+    if knowledge_calls:
+        return knowledge_calls
     for planner in (
         lambda: plan_combine_from_context(query, prior_messages),
         lambda: plan_detail_with_context(query, prior_messages),
@@ -464,6 +671,83 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
     from eda_mcp_client.web.tool_router import auto_tool_calls_for_query
     return auto_tool_calls_for_query(query)
 
+
+
+
+
+_GET_VERB_RE = re.compile(r"^\s*get\s+(.+)$", re.I)
+
+
+def _looks_like_instance_name(token: str) -> bool:
+    t = (token or "").strip()
+    if not t or " " in t:
+        return False
+    if re.search(r"[-_.]\d", t):
+        return True
+    if re.search(r"\d", t) and re.search(r"[-_]", t):
+        return True
+    return False
+
+
+def _list_command_suggestions(cr: "CRDefinition") -> list[Suggestion]:
+    """User-facing command alternatives for a matched CR type."""
+    plural = cr.aliases[0] if cr.aliases else cr.key
+    if not plural.endswith("s"):
+        plural = f"{plural}s"
+    short_candidates = [a for a in cr.aliases if " " not in a]
+    short = next((a for a in short_candidates if a.endswith("s")), None)
+    if not short:
+        short = next((a for a in short_candidates if len(a) <= 8), None)
+    if not short:
+        short = short_candidates[0] if short_candidates else plural
+    if not short.endswith("s"):
+        short_plural = f"{short}s"
+    else:
+        short_plural = short
+    cmds = [
+        Suggestion(cr.key, cr.label, short_plural, command=f"show {short_plural}"),
+        Suggestion(cr.key, cr.label, short_plural, command=f"list {short_plural}"),
+    ]
+    if any(" " in a for a in cr.aliases):
+        long_alias = next((a for a in cr.aliases if " " in a), None)
+        if long_alias:
+            cmds.append(Suggestion(cr.key, cr.label, long_alias, command=f"show {long_alias}"))
+    return cmds
+
+
+def _match_cr_from_remainder(remainder: str) -> "CRDefinition | None":
+    norm = _strip_list_all_prefix(_normalize_list_remainder(remainder))
+    if not norm:
+        return None
+    cr = resolve_cr(norm)
+    if cr:
+        return cr
+    return match_cr_from_query(f"show {norm}")
+
+
+def _plan_get_query(query: str) -> PrefetchPlan | None:
+    """Handle 'get <resource>' patterns: auto-route list or suggest alternatives."""
+    m = _GET_VERB_RE.match((query or "").strip())
+    if not m:
+        return None
+    remainder = _strip_list_all_prefix(_normalize_list_remainder(m.group(1)))
+    if not remainder or _looks_like_instance_name(remainder):
+        return None
+    cr = _match_cr_from_remainder(remainder)
+    if not cr:
+        return None
+    suggestions = _list_command_suggestions(cr)
+    raw = (query or "").strip().lower()
+    ambiguous_get = bool(_POSSESSIVE_SUFFIX_RE.search(m.group(1).strip().lower())) or raw.startswith("get ")
+    return PrefetchPlan(
+        tool_calls=[{
+            "id": f"auto-{cr.key}",
+            "name": "list_eda_resources",
+            "arguments": {"resource_type": cr.key},
+        }],
+        suggestions=suggestions if ambiguous_get else [],
+        ambiguous=bool(suggestions),
+    )
 
 
 def plan_list_query(query: str) -> PrefetchPlan | None:
@@ -503,15 +787,22 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
 
     cr = match_cr_from_query(query)
     if cr:
-        return PrefetchPlan(tool_calls=[{
+        plan = PrefetchPlan(tool_calls=[{
             "id": f"auto-{cr.key}",
             "name": "list_eda_resources",
             "arguments": {"resource_type": cr.key},
         }])
+        if re.match(r"^\s*get\b", query, re.I):
+            plan.suggestions = _list_command_suggestions(cr)
+        return plan
 
     # Generic "interfaces" with no qualifier already handled by catalog; if interface token but ambiguous qualifiers
     if _has_interface(q) and any(w in q for w in ("mpls", "ldp", "ospf", "routing")):
         return PrefetchPlan(suggestions=_interface_suggestions(q), ambiguous=True)
+
+    get_plan = _plan_get_query(query)
+    if get_plan:
+        return get_plan
 
     return None
 

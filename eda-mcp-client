@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Unified launcher — wraps web UI and CLI into one entry point.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export EDA_MCP_CLIENT_HOME="$ROOT"
+cd "$ROOT"
+export UV_NATIVE_TLS=1
+
+if [[ -x "$ROOT/.venv/bin/eda-mcp-client" ]]; then
+  exec "$ROOT/.venv/bin/eda-mcp-client" "$@"
+fi
+if [[ -x "$ROOT/.venv/bin/python" ]]; then
+  export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+  exec "$ROOT/.venv/bin/python" -m eda_mcp_client.launcher "$@"
+fi
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --no-sync eda-mcp-client "$@"
+fi
+if command -v python3 >/dev/null 2>&1; then
+  export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+  exec python3 -m eda_mcp_client.launcher "$@"
+fi
+echo "eda-mcp-client: no .venv, uv, or python3 found" >&2
+exit 1

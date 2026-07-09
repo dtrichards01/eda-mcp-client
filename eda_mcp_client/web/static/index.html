@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>EDA MCP Client</title>
-  <link rel="stylesheet" href="/static/style.css?v=2" />
+  <link rel="stylesheet" href="/static/style.css?v=7" />
 </head>
 <body>
   <header class="topbar">
@@ -15,6 +15,11 @@
         <p class="subtitle">Nokia Event-Driven Automation</p>
       </div>
     </div>
+    <div id="auth-controls" class="auth-controls hidden">
+      <span id="auth-user" class="auth-user"></span>
+      <button type="button" id="auth-logout" class="btn secondary">Log out</button>
+    </div>
+    <button type="button" id="auth-login-btn" class="btn secondary hidden">Log in</button>
     <div id="status" class="status loading">Connecting…</div>
   </header>
 
@@ -42,11 +47,55 @@
           <h2 id="tool-title">Select a tool</h2>
           <p id="tool-desc" class="muted"></p>
           <div id="tool-workspace">
+            <div id="eql-tool-form" class="hidden tool-form">
+              <label for="eql-namespace">Namespace (optional)</label>
+              <select id="eql-namespace" class="search">
+                <option value="">All namespaces (cluster-wide)</option>
+              </select>
+              <label for="eql-query">EQL query</label>
+              <textarea id="eql-query" rows="5" spellcheck="false" class="search mono"></textarea>
+              <p class="muted tool-hint">Paste an EQL query. Examples: <code>.namespace.resources.cr.core_eda_nokia_com.v1.toponode</code> &middot; <code>.namespace.alarms.v1.alarm where (cleared = "false")</code></p>
+            </div>
+            <div id="list-workflows-tool-form" class="hidden tool-form">
+              <p class="muted tool-hint">Lists all <strong>WorkflowDefinition</strong> resources (via <code>list-eda-resources</code>). The MCP <code>list-workflows</code> tool returns workflow instances; definitions are queried as CRs.</p>
+            </div>
+            <div id="get-eda-resource-tool-form" class="hidden tool-form">
+              <label for="get-cr-preset">Resource type</label>
+              <select id="get-cr-preset" class="search"></select>
+              <label for="get-cr-name">Name</label>
+              <input id="get-cr-name" class="search" placeholder="e.g. node-1 (leave empty to list all)" />
+              <p class="muted tool-hint">Leave name empty to list every resource of the selected type.</p>
+              <details class="tool-advanced">
+                <summary>Advanced (group / version / kind)</summary>
+                <label for="get-cr-group">Group</label>
+                <input id="get-cr-group" class="search" spellcheck="false" />
+                <label for="get-cr-version">Version</label>
+                <input id="get-cr-version" class="search" spellcheck="false" />
+                <label for="get-cr-kind">Kind</label>
+                <input id="get-cr-kind" class="search" spellcheck="false" />
+              </details>
+            </div>
+            <div id="list-eda-resources-tool-form" class="hidden tool-form">
+              <label for="list-cr-preset">Resource type</label>
+              <select id="list-cr-preset" class="search"></select>
+              <label for="list-cr-name">Name</label>
+              <input id="list-cr-name" class="search" value="all" placeholder="all" />
+              <p class="muted tool-hint">Use <code>all</code> to list every resource of this kind.</p>
+              <details class="tool-advanced">
+                <summary>Advanced (group / version / kind)</summary>
+                <label for="list-cr-group">Group</label>
+                <input id="list-cr-group" class="search" spellcheck="false" />
+                <label for="list-cr-version">Version</label>
+                <input id="list-cr-version" class="search" spellcheck="false" />
+                <label for="list-cr-kind">Kind</label>
+                <input id="list-cr-kind" class="search" spellcheck="false" />
+              </details>
+            </div>
             <div id="generic-tool-form">
               <label for="tool-args">Arguments (JSON)</label>
               <textarea id="tool-args" rows="10" spellcheck="false">{}</textarea>
-              <button id="call-tool" class="btn primary" disabled>Run tool</button>
             </div>
+            <button id="call-tool" class="btn primary" disabled>Run tool</button>
             <div id="transactions-tool-form" class="hidden">
               <div class="txn-toolbar">
                 <button id="load-transactions" class="btn primary">Load transactions</button>
@@ -142,7 +191,7 @@
           <ul id="template-service-list" class="item-list">
             <li class="active" data-template="virtualnetwork">
               <span class="item-title">VirtualNetwork</span>
-              <span class="item-desc muted">L2 / L2+IRB / L3 routed profiles</span>
+              <span class="item-desc muted">L2 / L2+IRB / L2+IRB+Routed / L3 routed profiles</span>
             </li>
           </ul>
         </div>
@@ -155,7 +204,7 @@
           <form id="vnet-template-form" class="template-form" autocomplete="off"></form>
           <div class="template-actions">
             <button type="button" id="vnet-preview-cr" class="btn secondary">Preview CR</button>
-            <button type="button" id="vnet-dry-run" class="btn primary">Dry run</button>
+            <button type="button" id="vnet-dry-run" class="btn secondary">Dry run</button>
             <button type="button" id="vnet-confirm-apply" class="btn secondary" disabled>Confirm</button>
           </div>
           <pre id="vnet-template-result" class="template-result muted">Select a profile and fill in the required fields.</pre>
@@ -167,15 +216,20 @@
       <div class="split">
         <div class="list-pane">
           <div class="pane-header">
-            <h2>Resources</h2>
+            <h2>Documentation</h2>
             <button id="refresh-resources" class="btn secondary">Refresh</button>
           </div>
           <ul id="resource-list" class="item-list"></ul>
+          <details id="mcp-resources-details" class="resource-mcp-details hidden">
+            <summary>MCP cluster resources</summary>
+            <ul id="mcp-resource-list" class="item-list"></ul>
+          </details>
         </div>
         <div class="detail-pane">
-          <h2>Read resource</h2>
-          <label for="resource-uri">URI</label>
-          <input id="resource-uri" class="search" placeholder="eda://…" />
+          <h2>Read</h2>
+          <p class="muted tool-hint">Select a doc above or paste a <code>local://docs/…</code>, <code>eda://…</code>, or <code>https://docs.eda.dev/…</code> URI.</p>
+          <label for="resource-uri">URI or URL</label>
+          <input id="resource-uri" class="search" placeholder="local://docs/administration" />
           <button id="read-resource" class="btn primary">Read</button>
         </div>
       </div>
@@ -229,12 +283,27 @@
     <aside class="output">
       <div class="pane-header">
         <h2>Output</h2>
-        <button id="clear-output" class="btn secondary">Clear</button>
+        <div class="output-actions">
+          <button id="toggle-raw-output" class="btn secondary hidden">Raw JSON</button>
+          <button id="clear-output" class="btn secondary">Clear</button>
+        </div>
       </div>
+      <div id="output-rich" class="output-rich hidden"></div>
       <pre id="output" class="output-box">Ready.</pre>
     </aside>
   </main>
 
-  <script src="/static/app.js?v=34"></script>
+  <script src="/static/app.js?v=51"></script>
+
+  <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
+    <div class="login-card">
+      <h2 id="login-title">Sign in to EDA</h2>
+      <p class="muted">You will be redirected to Keycloak. Your EDA permissions follow your assigned roles.</p>
+      <a id="login-keycloak" class="btn secondary login-keycloak" href="/api/auth/login">Continue to Keycloak</a>
+      <p id="login-error" class="login-error hidden"></p>
+      <button type="button" id="login-cancel" class="btn secondary">Cancel</button>
+    </div>
+  </div>
+
 </body>
 </html>

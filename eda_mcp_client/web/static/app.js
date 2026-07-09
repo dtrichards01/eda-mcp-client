@@ -10,6 +10,101 @@ let sendChatPromise = null;
 let chatSubmitLock = false;
 let lastChatSubmitKey = "";
 let lastChatSubmitAt = 0;
+let lastToolResult = null;
+let showingRawOutput = false;
+
+const EQL_EXAMPLE = ".namespace.resources.cr.core_eda_nokia_com.v1.toponode";
+// Verified via API; alarms example also works: EQL_EXAMPLE_ALARMS
+
+const EQL_EXAMPLE_ALARMS = '.namespace.alarms.v1.alarm where (cleared = "false")';
+
+let crCatalogTypes = null;
+let cachedNamespaces = null;
+
+let authState = { auth_enabled: false, logged_in: false, user: null };
+
+function showLoginModal(message = "") {
+  const modal = $("#login-modal");
+  const err = $("#login-error");
+  if (modal) modal.classList.remove("hidden");
+  if (err) {
+    if (message) {
+      err.textContent = message;
+      err.classList.remove("hidden");
+    } else {
+      err.textContent = "";
+      err.classList.add("hidden");
+    }
+  }
+}
+
+function hideLoginModal() {
+  $("#login-modal")?.classList.add("hidden");
+}
+
+function updateAuthUI(auth) {
+  authState = { ...authState, ...auth };
+  const controls = $("#auth-controls");
+  const loginBtn = $("#auth-login-btn");
+  const userEl = $("#auth-user");
+  if (!auth?.auth_enabled) {
+    controls?.classList.add("hidden");
+    loginBtn?.classList.add("hidden");
+    return;
+  }
+  if (auth.logged_in) {
+    controls?.classList.remove("hidden");
+    loginBtn?.classList.add("hidden");
+    if (userEl) userEl.textContent = auth.user?.username || "signed in";
+    hideLoginModal();
+  } else {
+    controls?.classList.add("hidden");
+    loginBtn?.classList.remove("hidden");
+    if (userEl) userEl.textContent = "";
+  }
+}
+
+
+function startKeycloakLogin() {
+  window.location.href = "/api/auth/login";
+}
+
+$("#auth-login-btn")?.addEventListener("click", () => startKeycloakLogin());
+$("#login-cancel")?.addEventListener("click", () => hideLoginModal());
+$("#auth-logout")?.addEventListener("click", async () => {
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+    updateAuthUI({ auth_enabled: true, logged_in: false, user: null });
+    showLoginModal();
+  } catch (e) {
+    showOutput(e.message, true);
+  }
+});
+
+async function loadAuthConfig() {
+  try {
+    const res = await fetch("/api/auth/config");
+    const auth = await res.json();
+    updateAuthUI(auth);
+    if (auth.auth_enabled && !auth.logged_in && new URLSearchParams(window.location.search).get('login_error')) showLoginModal(new URLSearchParams(window.location.search).get('login_error'));
+    return auth;
+  } catch {
+    return null;
+  }
+}
+
+
+
+const TOOL_FORM_IDS = [
+  "generic-tool-form",
+  "eql-tool-form",
+  "get-eda-resource-tool-form",
+  "list-eda-resources-tool-form",
+  "list-workflows-tool-form",
+  "transactions-tool-form",
+  "transaction-detail-tool-form",
+];
+
 
 function setTxnActionButtonsEnabled(enabled) {
   for (const id of ["txn-revert", "txn-restore", "panel-revert-txn", "panel-restore-txn"]) {
@@ -55,6 +150,10 @@ async function runTransactionUndo(transactionId, action, opts = {}) {
     : resolveSelectedTransactionId();
   const path = action === "restore" ? "restore" : "revert";
   const label = action === "restore" ? "Restoring" : "Reverting";
+  const verb = action === "restore" ? "restore cluster state to" : "revert";
+  if (!opts.skipConfirm && !window.confirm(`${label} transaction ${id}? This will ${verb} that commit.`)) {
+    return null;
+  }
   setTxnActionButtonsEnabled(false);
   showTxnActionFeedback(`${label} transaction ${id}…`);
   try {
@@ -75,19 +174,96 @@ async function runTransactionUndo(transactionId, action, opts = {}) {
 
 
 
+function resetOutputView() {
+  const rich = $("#output-rich");
+  const toggle = $("#toggle-raw-output");
+  rich?.classList.add("hidden");
+  rich && (rich.innerHTML = "");
+  toggle?.classList.add("hidden");
+  output?.classList.remove("hidden");
+  showingRawOutput = false;
+  lastToolResult = null;
+}
+
 function showOutput(data, isError = false) {
   if (!output) return;
+  resetOutputView();
   const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
   output.textContent = text;
   output.style.color = isError ? "#f85149" : "#e8eef7";
 }
 
+function renderToolOutputDisplay(display, raw) {
+  const rich = $("#output-rich");
+  const toggle = $("#toggle-raw-output");
+  if (!rich || !output) return showOutput(raw);
+
+  rich.innerHTML = "";
+  if (display?.title) {
+    const h = document.createElement("h3");
+    h.className = "output-title";
+    h.textContent = display.summary ? `${display.title} — ${display.summary}` : display.title;
+    rich.appendChild(h);
+  }
+
+  const table = renderDisplayTable(display);
+  if (table) {
+    table.className = "txn-table";
+    const wrap = document.createElement("div");
+    wrap.className = "output-table-wrap scroll-region";
+    wrap.appendChild(table);
+    rich.appendChild(wrap);
+  } else if (display?.markdown) {
+    const prose = document.createElement("div");
+    prose.className = display.report ? "chat-prose cr-report" : "chat-prose";
+    prose.appendChild(renderDocsMarkdown(display.markdown));
+    rich.appendChild(prose);
+  } else {
+    return showOutput(raw);
+  }
+
+  lastToolResult = raw;
+  showingRawOutput = false;
+  rich.classList.remove("hidden");
+  output.classList.add("hidden");
+  output.textContent = JSON.stringify(raw, null, 2);
+  output.style.color = raw?.isError ? "#f85149" : "#e8eef7";
+  toggle?.classList.remove("hidden");
+  if (toggle) toggle.textContent = "Raw JSON";
+}
+
+async function showToolOutput(toolName, result, isError = false) {
+  if (isError) {
+    showOutput(result, true);
+    return;
+  }
+  try {
+    const display = await api("/api/tools/format", {
+      method: "POST",
+      body: JSON.stringify({ name: toolName, result }),
+    });
+    if (!display || display.type === "error") {
+      showOutput(result, Boolean(result?.isError));
+      return;
+    }
+    renderToolOutputDisplay(display, result);
+  } catch {
+    showOutput(result, Boolean(result?.isError));
+  }
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    credentials: "same-origin",
     ...options,
   });
   const body = await res.json().catch(() => ({}));
+  if (res.status === 401 && authState.auth_enabled) {
+    updateAuthUI({ auth_enabled: true, logged_in: false, user: null });
+    showLoginModal(body.detail || "Login required");
+    throw new Error(formatApiError(body.detail, "Login required"));
+  }
   if (!res.ok) throw new Error(formatApiError(body.detail, res.statusText));
   return body;
 }
@@ -96,8 +272,12 @@ async function loadStatus() {
   const el = $("#status");
   try {
     const s = await api("/api/status");
+    if (s.auth) updateAuthUI(s.auth);
     if (!s.connected) throw new Error(s.error || "Not connected");
-    el.textContent = `Connected · ${s.host} · ${s.tool_count} tools`;
+    const user = s.auth?.user?.username || s.user;
+    el.textContent = user
+      ? `Connected · ${s.host} · ${user} · ${s.tool_count} tools`
+      : `Connected · ${s.host} · ${s.tool_count} tools`;
     el.className = "status ok";
   } catch (e) {
     el.textContent = `Disconnected · ${e.message}`;
@@ -110,7 +290,7 @@ function renderList(el, items, onClick, getKey) {
   for (const item of items) {
     const li = document.createElement("li");
     li.innerHTML = `<span class="name">${item.name}</span><span class="desc">${item.description || item.title || ""}</span>`;
-    li.onclick = () => onClick(item, li);
+    li.onclick = () => Promise.resolve(onClick(item, li)).catch((e) => showOutput(e.message, true));
     li.dataset.key = getKey(item);
     el.appendChild(li);
   }
@@ -138,32 +318,103 @@ async function loadTools() {
     }
     $("#tool-args").value = JSON.stringify(example, null, 2);
     $("#call-tool").disabled = false;
-    configureToolWorkspace(tool);
+    configureToolWorkspace(tool).catch((e) => showOutput(e.message, true));
   }, (t) => t.name);
 }
 
+function selectResourceItem(listEl, li, uri) {
+  listEl?.querySelectorAll("li.resource-item").forEach((n) => n.classList.remove("active"));
+  li.classList.add("active", "resource-item");
+  $("#resource-uri").value = uri;
+}
+
+function renderResourceItems(listEl, items, sectionLabel) {
+  if (!listEl || !items.length) return;
+  const hdr = document.createElement("li");
+  hdr.className = "resource-section";
+  hdr.innerHTML = `<span class="name">${sectionLabel}</span>`;
+  listEl.appendChild(hdr);
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.className = "resource-item";
+    li.innerHTML = `<span class="name">${item.title || item.name}</span><span class="desc">${item.description || item.title || ""}</span>`;
+    li.onclick = () => selectResourceItem(listEl, li, item.uri);
+    li.ondblclick = () => readResourceUri(item.uri);
+    listEl.appendChild(li);
+  }
+}
+
+function extractResourceMarkdown(data) {
+  if (data?.markdown) return data.markdown;
+  for (const block of data?.contents || []) {
+    if (block?.text) return block.text;
+  }
+  return null;
+}
+
+function showResourceOutput(data, isError = false) {
+  if (isError) return showOutput(data, true);
+  const md = extractResourceMarkdown(data);
+  if (md) {
+    renderToolOutputDisplay({
+      title: data.title || "Resource",
+      summary: data.summary || data.url || data.uri || "",
+      markdown: md,
+    }, data);
+    return;
+  }
+  showOutput(data, false);
+}
+
+async function readResourceUri(uri) {
+  const readBtn = $("#read-resource");
+  const trimmed = (uri || "").trim();
+  if (!trimmed) {
+    showOutput("URI or URL required", true);
+    return;
+  }
+  if (readBtn) readBtn.disabled = true;
+  showOutput(`Reading ${trimmed}…`);
+  try {
+    const data = await api("/api/resources/read", {
+      method: "POST",
+      body: JSON.stringify({ uri: trimmed }),
+    });
+    showResourceOutput(data, false);
+  } catch (e) {
+    showOutput(e.message, true);
+  } finally {
+    if (readBtn) readBtn.disabled = false;
+  }
+}
+
 async function loadResources() {
-  const data = await api("/api/resources");
-  const items = [
-    ...data.resources.map((r) => ({ ...r, kind: "resource" })),
-    ...data.templates.map((t) => ({
-      name: t.name,
-      description: t.description || t.title,
-      uri: t.uriTemplate,
-      kind: "template",
-    })),
-  ];
-  renderList($("#resource-list"), items, (item, li) => {
-    $("#resource-list li").forEach((n) => n.classList.remove("active"));
-    li.classList.add("active");
-    $("#resource-uri").value = item.uri;
-  }, (i) => i.uri);
+  const [localData, remoteData] = await Promise.all([
+    api("/api/local-resources"),
+    api("/api/resources"),
+  ]);
+  const localList = $("#resource-list");
+  const mcpList = $("#mcp-resource-list");
+  const mcpDetails = $("#mcp-resources-details");
+  if (localList) localList.innerHTML = "";
+  if (mcpList) mcpList.innerHTML = "";
+
+  const localItems = (localData.resources || []).map((r) => ({ ...r, kind: "local" }));
+  renderResourceItems(localList, localItems, "Bundled docs");
+
+  const mcpItems = (remoteData.resources || []).map((r) => ({ ...r, kind: "mcp" }));
+  if (mcpItems.length && mcpList && mcpDetails) {
+    mcpDetails.classList.remove("hidden");
+    renderResourceItems(mcpList, mcpItems, "From MCP server");
+  } else if (mcpDetails) {
+    mcpDetails.classList.add("hidden");
+  }
 }
 
 async function loadPrompts() {
   renderList($("#prompt-list"), await api("/api/prompts"), (prompt, li) => {
     selectedPrompt = prompt;
-    $("#prompt-list li").forEach((n) => n.classList.remove("active"));
+    $("#prompt-list")?.querySelectorAll("li").forEach((n) => n.classList.remove("active"));
     li.classList.add("active");
     $("#prompt-title").textContent = prompt.title || prompt.name;
     $("#prompt-desc").textContent = prompt.description || "";
@@ -189,6 +440,9 @@ document.querySelectorAll(".tab").forEach((tab) => {
       loadTransactionList().catch((e) => showOutput(e.message, true));
     }
     if (tab.dataset.tab === "templates") loadVnetTemplates().catch((e) => showOutput(e.message, true));
+    if (tab.dataset.tab === "resources" && !$("#resource-list")?.children.length) {
+      loadResources().catch((e) => showOutput(e.message, true));
+    }
   };
 });
 
@@ -201,29 +455,28 @@ $("#tool-search").oninput = () => loadTools().catch(() => {});
 
 $("#call-tool").onclick = async () => {
   if (!selectedTool) return;
+  const callBtn = $("#call-tool");
   try {
-    const args = JSON.parse($("#tool-args").value || "{}");
-    showOutput(await api("/api/tools/call", {
+    callBtn.disabled = true;
+    const { toolName, args } = resolveToolCall();
+    showOutput(`Running ${toolName}…`);
+    const result = await api("/api/tools/call", {
       method: "POST",
-      body: JSON.stringify({ name: selectedTool.name, arguments: args }),
-    }));
+      body: JSON.stringify({ name: toolName, arguments: args }),
+    });
+    if (result.isError) {
+      await showToolOutput(toolName, toolResultErrorText(result), true);
+      return;
+    }
+    await showToolOutput(toolName, result, false);
   } catch (e) {
     showOutput(e.message, true);
+  } finally {
+    if (callBtn) callBtn.disabled = !selectedTool;
   }
 };
 
-$("#read-resource").onclick = async () => {
-  try {
-    const uri = $("#resource-uri").value.trim();
-    if (!uri) throw new Error("URI required");
-    showOutput(await api("/api/resources/read", {
-      method: "POST",
-      body: JSON.stringify({ uri }),
-    }));
-  } catch (e) {
-    showOutput(e.message, true);
-  }
-};
+$("#read-resource").onclick = () => readResourceUri($("#resource-uri").value);
 
 $("#get-prompt").onclick = async () => {
   if (!selectedPrompt) return;
@@ -238,12 +491,33 @@ $("#get-prompt").onclick = async () => {
   }
 };
 
-$("#clear-output").onclick = () => { output.textContent = "Ready."; };
+$("#clear-output").onclick = () => {
+  resetOutputView();
+  output.textContent = "Ready.";
+  output.style.color = "#e8eef7";
+};
+
+$("#toggle-raw-output")?.addEventListener("click", () => {
+  if (!lastToolResult) return;
+  showingRawOutput = !showingRawOutput;
+  const rich = $("#output-rich");
+  const toggle = $("#toggle-raw-output");
+  if (showingRawOutput) {
+    rich?.classList.add("hidden");
+    output?.classList.remove("hidden");
+    if (toggle) toggle.textContent = "Formatted";
+  } else {
+    rich?.classList.remove("hidden");
+    output?.classList.add("hidden");
+    if (toggle) toggle.textContent = "Raw JSON";
+  }
+});
 
 initChatPromptAutocomplete();
 
 (async function init() {
   try {
+    await loadAuthConfig();
     await loadStatus();
     await loadChatStatus();
     await Promise.all([loadTools(), loadResources(), loadPrompts()]);
@@ -254,27 +528,225 @@ initChatPromptAutocomplete();
 })();
 
 
-function configureToolWorkspace(tool) {
-  const generic = $("#generic-tool-form");
-  const txnList = $("#transactions-tool-form");
-  const txnDetail = $("#transaction-detail-tool-form");
-  generic.classList.add("hidden");
-  txnList.classList.add("hidden");
-  txnDetail.classList.add("hidden");
+
+
+function scopeEqlToNamespace(eql, namespace) {
+  const query = (eql || "").trim();
+  const ns = (namespace || "").trim();
+  if (!query || !ns) return query;
+  const safeNs = ns.replace(/"/g, '\"');
+  const clause = `(.namespace.name = "${safeNs}")`;
+  if (!/where/i.test(query)) return `${query} where ${clause}`;
+  const openParen = query.match(/where\s*\(/i);
+  if (openParen) {
+    const insertAt = openParen.index + openParen[0].length;
+    return `${query.slice(0, insertAt)}${clause} AND ${query.slice(insertAt)}`;
+  }
+  return `${query} AND ${clause}`;
+}
+
+async function loadEqlNamespaces(force = false) {
+  const sel = $("#eql-namespace");
+  if (!sel) return [];
+  if (cachedNamespaces?.length && !force) return cachedNamespaces;
+  try {
+    const data = await api("/api/namespaces");
+    cachedNamespaces = data.namespaces || [];
+  } catch {
+    cachedNamespaces = cachedNamespaces || [];
+  }
+  const current = sel.value;
+  sel.innerHTML = '<option value="">All namespaces (cluster-wide)</option>';
+  for (const name of cachedNamespaces) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  if (current && cachedNamespaces.includes(current)) sel.value = current;
+  return cachedNamespaces;
+}
+
+async function ensureCrCatalog() {
+  if (crCatalogTypes?.length) return crCatalogTypes;
+  const data = await api("/api/cr-catalog");
+  crCatalogTypes = data.types || [];
+  return crCatalogTypes;
+}
+
+function crCategoryLabel(group) {
+  return (group || "").replace(/_eda_nokia_com$/, "").replace(/_/g, " ");
+}
+
+function populateCrTypeSelect(selectId, prefix, preferredKey = "toponode") {
+  const sel = $(selectId);
+  if (!sel || !crCatalogTypes?.length) return;
+  sel.innerHTML = "";
+  const byCategory = {};
+  for (const cr of crCatalogTypes) {
+    const cat = crCategoryLabel(cr.group) || cr.group;
+    (byCategory[cat] ||= []).push(cr);
+  }
+  for (const cat of Object.keys(byCategory).sort((a, b) => a.localeCompare(b))) {
+    const og = document.createElement("optgroup");
+    og.label = cat;
+    for (const cr of byCategory[cat].sort((a, b) => a.label.localeCompare(b.label))) {
+      const opt = document.createElement("option");
+      opt.value = cr.key;
+      opt.textContent = cr.label;
+      og.appendChild(opt);
+    }
+    sel.appendChild(og);
+  }
+  sel.onchange = () => applyCrPreset(prefix, sel.value);
+  const keys = crCatalogTypes.map((c) => c.key);
+  const pick = keys.includes(preferredKey) ? preferredKey : keys[0];
+  if (pick) sel.value = pick;
+  applyCrPreset(prefix, sel.value);
+}
+
+function applyCrPreset(prefix, key) {
+  const preset = crCatalogTypes?.find((c) => c.key === key);
+  if (!preset) return;
+  const group = $(`#${prefix}-cr-group`);
+  const version = $(`#${prefix}-cr-version`);
+  const kind = $(`#${prefix}-cr-kind`);
+  if (group) group.value = preset.group;
+  if (version) version.value = preset.version;
+  if (kind) kind.value = preset.kind;
+}
+
+function toolResultErrorText(result) {
+  if (!result) return "Tool call failed";
+  if (typeof result === "string") return result;
+  const text = (result.content || [])
+    .filter((b) => b.type === "text" && b.text)
+    .map((b) => b.text)
+    .join("\n");
+  return text || "Tool returned an error";
+}
+
+function resolveToolCall() {
+  if (!selectedTool) throw new Error("Select a tool first");
+  const args = buildToolArguments();
+  let toolName = selectedTool.name;
+  if (toolName === "list-workflows") {
+    toolName = "list-eda-resources";
+    return {
+      toolName,
+      args: {
+        group: "core_eda_nokia_com",
+        version: "v1",
+        kind: "workflowdefinition",
+        name: "all",
+      },
+    };
+  }
+  if (toolName === "get-eda-resource" && activeToolFormId() === "get-eda-resource") {
+    const name = ($("#get-cr-name")?.value || "").trim();
+    if (!name) {
+      toolName = "list-eda-resources";
+      return { toolName, args: { ...args, name: "all" } };
+    }
+  }
+  return { toolName, args };
+}
+
+function hideAllToolForms() {
+  for (const id of TOOL_FORM_IDS) {
+    $(`#${id}`)?.classList.add("hidden");
+  }
+}
+
+function activeToolFormId() {
+  if (!$("#generic-tool-form")?.classList.contains("hidden")) return "generic";
+  if (!$("#eql-tool-form")?.classList.contains("hidden")) return "eql";
+  if (!$("#get-eda-resource-tool-form")?.classList.contains("hidden")) return "get-eda-resource";
+  if (!$("#list-eda-resources-tool-form")?.classList.contains("hidden")) return "list-eda-resources";
+  if (!$("#list-workflows-tool-form")?.classList.contains("hidden")) return "list-workflows";
+  return "none";
+}
+
+function buildToolArguments() {
+  const form = activeToolFormId();
+  if (form === "eql") {
+    const eql = ($("#eql-query")?.value || "").trim();
+    if (!eql) throw new Error("EQL query is required");
+    const namespace = ($("#eql-namespace")?.value || "").trim();
+    return { eql: scopeEqlToNamespace(eql, namespace) };
+  }
+  if (form === "get-eda-resource") {
+    const name = ($("#get-cr-name")?.value || "").trim();
+    const group = ($("#get-cr-group")?.value || "").trim();
+    const version = ($("#get-cr-version")?.value || "").trim();
+    const kind = ($("#get-cr-kind")?.value || "").trim();
+    if (!group || !version || !kind) throw new Error("Group, version, and kind are required");
+    const out = { group, version, kind };
+    if (name) out.name = name;
+    return out;
+  }
+  if (form === "list-workflows") {
+    return {
+      group: "core_eda_nokia_com",
+      version: "v1",
+      kind: "workflowdefinition",
+      name: "all",
+    };
+  }
+  if (form === "list-eda-resources") {
+    const name = ($("#list-cr-name")?.value || "").trim() || "all";
+    const group = ($("#list-cr-group")?.value || "").trim();
+    const version = ($("#list-cr-version")?.value || "").trim();
+    const kind = ($("#list-cr-kind")?.value || "").trim();
+    if (!group || !version || !kind) throw new Error("Group, version, and kind are required");
+    return { group, version, kind, name };
+  }
+  if (form === "generic") {
+    return JSON.parse($("#tool-args")?.value || "{}");
+  }
+  throw new Error("No tool form active");
+}
+
+async function configureToolWorkspace(tool) {
+  hideAllToolForms();
+  const callBtn = $("#call-tool");
+  callBtn?.classList.remove("hidden");
 
   if (tool.name === "get-transactions") {
-    txnList.classList.remove("hidden");
-    txnDetail.classList.remove("hidden");
+    $("#transactions-tool-form")?.classList.remove("hidden");
+    $("#transaction-detail-tool-form")?.classList.remove("hidden");
+    callBtn?.classList.add("hidden");
     if (selectedTransactionId) $("#txn-detail-id").value = selectedTransactionId;
     if (!cachedTransactions.length) loadTransactionList().catch((e) => showOutput(e.message, true));
     return;
   }
   if (tool.name === "trans-get-result-execution-v3") {
-    txnDetail.classList.remove("hidden");
+    $("#transaction-detail-tool-form")?.classList.remove("hidden");
+    callBtn?.classList.add("hidden");
     if (selectedTransactionId) $("#txn-detail-id").value = selectedTransactionId;
     return;
   }
-  generic.classList.remove("hidden");
+
+  if (tool.name === "eql") {
+    $("#eql-tool-form")?.classList.remove("hidden");
+    const eqlInput = $("#eql-query");
+    if (eqlInput && !eqlInput.value.trim()) eqlInput.value = EQL_EXAMPLE;
+    await loadEqlNamespaces().catch(() => {});
+  } else if (tool.name === "list-workflows") {
+    $("#list-workflows-tool-form")?.classList.remove("hidden");
+  } else if (tool.name === "get-eda-resource") {
+    $("#get-eda-resource-tool-form")?.classList.remove("hidden");
+    await ensureCrCatalog();
+    populateCrTypeSelect("#get-cr-preset", "get", "toponode");
+  } else if (tool.name === "list-eda-resources") {
+    $("#list-eda-resources-tool-form")?.classList.remove("hidden");
+    await ensureCrCatalog();
+    populateCrTypeSelect("#list-cr-preset", "list", "toponode");
+    const listName = $("#list-cr-name");
+    if (listName && !listName.value.trim()) listName.value = "all";
+  } else {
+    $("#generic-tool-form")?.classList.remove("hidden");
+  }
 }
 
 
@@ -1148,6 +1620,36 @@ async function sendChat() {
   return sendChatPromise;
 }
 
+
+function appendSuggestionChips(suggestions) {
+  if (!suggestions?.length) return;
+  const log = $("#chat-log");
+  if (!log) return;
+  const wrap = document.createElement("div");
+  wrap.className = "chat-suggestion-chips";
+  const label = document.createElement("div");
+  label.className = "chat-suggestion-label";
+  label.textContent = "Try:";
+  wrap.appendChild(label);
+  suggestions.forEach((s) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-suggestion-chip";
+    btn.textContent = s.command || `show ${s.hint || s.label}`;
+    btn.title = s.label || s.hint || "";
+    btn.onclick = () => {
+      const input = $("#chat-input");
+      if (input) {
+        input.value = btn.textContent;
+        input.focus();
+      }
+    };
+    wrap.appendChild(btn);
+  });
+  log.appendChild(wrap);
+  log.scrollTop = log.scrollHeight;
+}
+
 async function _sendChatImpl() {
   const input = $("#chat-input");
   const send = $("#chat-send");
@@ -1207,6 +1709,9 @@ async function _sendChatImpl() {
     if ("workflow_applied" in result) workflowApplied = result.workflow_applied;
     appendFormattedTables(result.tool_trace);
     appendRichBubble("assistant", result.reply || "(no response)");
+    if (result.suggestions?.length) {
+      appendSuggestionChips(result.suggestions);
+    }
     appendToolTrace(result.tool_trace);
     const out = { reply: result.reply, tables: (result.formatted_tables || []).map((t) => t.title), tools: (result.tool_trace || []).map((t) => t.name) };
     showOutput(out);
@@ -1296,6 +1801,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
 let vnetTemplateSchema = null;
 let selectedVnetProfile = "l2-only";
 let vnetWorkflowPending = null;
+let vnetTemplateOptions = { filter: [], qos: [], egress_qos: [] };
 let vnetActionInFlight = false;
 
 const VNET_HIDDEN_FIELDS = new Set([
@@ -1303,6 +1809,8 @@ const VNET_HIDDEN_FIELDS = new Set([
   "vni_pool",
   "tunnel_index_pool",
   "mac_learning_enabled",
+  "router_type",
+  "bd_type",
 ]);
 
 function vnetSchemaWithoutHiddenFields(schema) {
@@ -1333,6 +1841,18 @@ function vnetSchemaWithoutHiddenFields(schema) {
 const VNET_FIELD_LABELS = {
   name: "Name",
   namespace: "Namespace",
+  vlan_filter: "VLAN Filter (ingress)",
+  vlan_qos: "VLAN QoS (ingress)",
+  vlan_egress_filter: "VLAN Filter (egress)",
+  vlan_egress_qos: "VLAN QoS (egress)",
+  irb_filter: "IRB Filter (ingress)",
+  irb_qos: "IRB QoS (ingress)",
+  irb_egress_filter: "IRB Filter (egress)",
+  irb_egress_qos: "IRB QoS (egress)",
+  routed_filter: "Routed Filter (ingress)",
+  routed_qos: "Routed QoS (ingress)",
+  routed_egress_filter: "Routed Filter (egress)",
+  routed_egress_qos: "Routed QoS (egress)",
   interface_selectors: "Interface selectors (comma-separated)",
   vlan_id: "VLAN ID",
   router_id: "Router ID",
@@ -1343,9 +1863,39 @@ const VNET_FIELD_LABELS = {
   bd_name: "Bridge domain name",
   router_name: "Router name",
   irb_name: "IRB name",
+  overlay_protocol: "Overlay routing protocol",
+  static_route_prefix: "Static route prefix",
+  static_route_nexthop: "Static route next-hop",
+  static_route_name: "Static route name",
+  bgp_local_as: "BGP local AS",
+  bgp_peer_as: "BGP peer AS",
+  bgp_peer_ip: "BGP peer IP",
+  bgp_group_name: "BGP group name",
+  bgp_peer_name: "BGP peer name",
+  ospf_area_id: "OSPF area ID",
+  ospf_interface_type: "OSPF interface type",
+  ospf_instance_name: "OSPF instance name",
+  ospf_area_name: "OSPF area name",
+  ospf_interface_name: "OSPF interface name",
 };
 
-function vnetFieldsForProfile(schema, profileId) {
+function vnetFieldVisible(field, formValues, profileId) {
+  const showWhen = field.show_when;
+  if (!showWhen) return true;
+  if (showWhen.profile && showWhen.profile !== profileId) return false;
+  for (const [key, expected] of Object.entries(showWhen)) {
+    if (key === "profile") continue;
+    const actual = formValues[key] ?? "";
+    if (Array.isArray(expected)) {
+      if (!expected.includes(actual)) return false;
+    } else if (String(actual) !== String(expected)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function vnetFieldsForProfile(schema, profileId, formValues = {}) {
   const fields = [];
   const meta = schema?.sections?.metadata?.required || [];
   for (const f of meta) {
@@ -1359,10 +1909,14 @@ function vnetFieldsForProfile(schema, profileId) {
       const required = Boolean(
         f.required_when_enabled
         || (f.required_for && f.required_for.includes(profileId))
-        || (sectionKey === "irb" && profileId === "l2-irb" && f.name === "ipv4_prefix")
-        || (sectionKey === "routed_interface" && profileId === "l3-routed-only" && ["interface", "ipv4_prefix"].includes(f.name))
+        || (sectionKey === "irb" && ["l2-irb", "l2-irb-routed"].includes(profileId) && f.name === "ipv4_prefix")
+        || (sectionKey === "routed_interface" && ["l3-routed-only", "l2-irb-routed"].includes(profileId) && ["interface", "ipv4_prefix"].includes(f.name))
+        || (sectionKey === "router" && profileId === "l2-irb-routed" && f.name === "router_id")
       );
-      fields.push({ ...f, section: sectionKey, required });
+      const fieldDef = { ...f, section: sectionKey, required };
+      if (vnetFieldVisible(fieldDef, formValues, profileId)) {
+        fields.push(fieldDef);
+      }
     }
   }
   const seen = new Set();
@@ -1371,6 +1925,37 @@ function vnetFieldsForProfile(schema, profileId) {
     seen.add(f.name);
     return true;
   });
+}
+
+
+async function loadVnetDropdownOptions(namespace) {
+  const ns = (namespace || "").trim();
+  const kinds = ["filter", "qos", "egress_qos"];
+  const results = await Promise.all(
+    kinds.map((kind) => api(`/api/templates/virtualnetwork/options?kind=${encodeURIComponent(kind)}&namespace=${encodeURIComponent(ns)}`).catch(() => ({ options: [] })))
+  );
+  vnetTemplateOptions = {
+    filter: results[0]?.options || [],
+    qos: results[1]?.options || [],
+    egress_qos: results[2]?.options || [],
+  };
+}
+
+function populateVnetDropdown(select, field, selectedValue = "") {
+  select.innerHTML = "";
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = field.required ? "— select —" : "(none)";
+  select.appendChild(blank);
+  const kind = field.options_kind || field.name;
+  const options = vnetTemplateOptions[kind] || vnetTemplateOptions[field.name] || [];
+  for (const name of options) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    select.appendChild(opt);
+  }
+  if (selectedValue) select.value = selectedValue;
 }
 
 function renderVnetProfileCards() {
@@ -1394,20 +1979,43 @@ function renderVnetProfileCards() {
 function renderVnetTemplateForm() {
   const form = $("#vnet-template-form");
   if (!form || !vnetTemplateSchema) return;
-  const fields = vnetFieldsForProfile(vnetTemplateSchema, selectedVnetProfile);
   const prev = Object.fromEntries(new FormData(form).entries());
+  const fields = vnetFieldsForProfile(vnetTemplateSchema, selectedVnetProfile, prev);
   form.innerHTML = "";
   for (const f of fields) {
     const label = document.createElement("label");
     label.className = f.name === "interface_selectors" ? "field-wide" : "";
     const title = VNET_FIELD_LABELS[f.name] || f.name.replace(/_/g, " ");
     label.innerHTML = `${escapeHtml(title)}${f.required ? " *" : ""}`;
-    const input = document.createElement("input");
-    input.name = f.name;
-    input.placeholder = f.example || f.default || "";
-    if (f.type === "integer") input.type = "number";
-    if (prev[f.name]) input.value = prev[f.name];
-    label.appendChild(input);
+    const readOnly = f.editable === false;
+    if (f.type === "dropdown") {
+      const select = document.createElement("select");
+      select.name = f.name;
+      if (readOnly) select.disabled = true;
+      if (Array.isArray(f.enum) && f.enum.length) {
+        select.innerHTML = "";
+        for (const optVal of f.enum) {
+          const opt = document.createElement("option");
+          opt.value = optVal;
+          opt.textContent = optVal;
+          select.appendChild(opt);
+        }
+        if (prev[f.name]) select.value = prev[f.name];
+        else if (f.default) select.value = f.default;
+      } else {
+        populateVnetDropdown(select, f, prev[f.name] || "");
+      }
+      label.appendChild(select);
+    } else {
+      const input = document.createElement("input");
+      input.name = f.name;
+      input.placeholder = f.example || f.default || "";
+      if (f.type === "integer") input.type = "number";
+      if (readOnly) input.readOnly = true;
+      if (prev[f.name]) input.value = prev[f.name];
+      label.appendChild(input);
+    }
+    if (readOnly) label.classList.add("field-readonly");
     form.appendChild(label);
   }
   const confirmBtn = $("#vnet-confirm-apply");
@@ -1419,8 +2027,10 @@ function collectVnetTemplateArgs() {
   const form = $("#vnet-template-form");
   const args = { profile: selectedVnetProfile };
   if (!form) return args;
-  for (const [key, value] of new FormData(form).entries()) {
-    if (String(value).trim()) args[key] = String(value).trim();
+  for (const el of form.querySelectorAll("input, select, textarea")) {
+    if (!el.name || el.disabled || el.readOnly) continue;
+    const value = String(el.value || "").trim();
+    if (value) args[el.name] = value;
   }
   return args;
 }
@@ -1441,6 +2051,9 @@ async function loadVnetTemplates() {
     selectedVnetProfile = vnetTemplateSchema.profiles[0].id;
   }
   renderVnetProfileCards();
+  renderVnetTemplateForm();
+  const ns = $("#vnet-template-form [name=namespace]")?.value || "";
+  await loadVnetDropdownOptions(ns);
   renderVnetTemplateForm();
 }
 
@@ -1501,6 +2114,15 @@ async function confirmVnetTemplate() {
   }
 }
 
+$("#vnet-template-form")?.addEventListener("change", (ev) => {
+  if (ev.target?.name === "namespace") {
+    loadVnetDropdownOptions(ev.target.value).then(() => renderVnetTemplateForm()).catch(() => {});
+    return;
+  }
+  if (ev.target?.name === "overlay_protocol") {
+    renderVnetTemplateForm();
+  }
+});
 $("#refresh-templates")?.addEventListener("click", () => loadVnetTemplates().catch((e) => setVnetTemplateResult(e.message, true)));
 $("#vnet-preview-cr")?.addEventListener("click", () => previewVnetTemplate().catch((e) => setVnetTemplateResult(e.message, true)));
 $("#vnet-dry-run")?.addEventListener("click", () => dryRunVnetTemplate().catch((e) => setVnetTemplateResult(e.message, true)));

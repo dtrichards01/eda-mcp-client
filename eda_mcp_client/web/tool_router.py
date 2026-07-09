@@ -9,7 +9,7 @@ from eda_mcp_client.web.cr_catalog import CR_BY_KEY, match_cr_from_query, resolv
 from eda_mcp_client.web.eql_views import match_eql_plans_from_query, resolve_view
 from eda_mcp_client.web.knowledge_router import auto_knowledge_tool_calls
 from eda_mcp_client.web.prompt_tools import plan_prompt_prefetch, plan_workflow_catalog_prefetch
-from eda_mcp_client.web.query_resolver import plan_detail_query, plan_list_query
+from eda_mcp_client.web.query_resolver import _is_list_all_query, plan_detail_query, plan_list_query
 
 # Wrong names models often emit → real MCP / local tool names
 TOOL_ALIASES: dict[str, str] = {
@@ -203,6 +203,10 @@ def auto_tool_calls_for_query(query: str) -> list[dict[str, Any]]:
     if is_workflow_runs_query(query):
         limit = 50
         return [{"id": "auto-workflow-runs", "name": "list_eda_workflow_runs", "arguments": {"limit": limit}}]
+    if _is_list_all_query(query):
+        plan = plan_list_query(query)
+        if plan and plan.tool_calls:
+            return plan.tool_calls
     detail = plan_detail_query(query)
     if detail and detail.tool_calls:
         return detail.tool_calls
@@ -212,9 +216,20 @@ def auto_tool_calls_for_query(query: str) -> list[dict[str, Any]]:
             return plan.tool_calls
         if plan.suggestions:
             return [{"id": "suggestions", "name": "_suggestions", "arguments": {
-                "suggestions": [{"resource_type": s.resource_type, "label": s.label, "hint": s.hint} for s in plan.suggestions],
+                "suggestions": [{"resource_type": s.resource_type, "label": s.label, "hint": s.hint, "command": s.command} for s in plan.suggestions],
                 "query": query,
             }}]
+    if not plan and re.match(r"^\s*get\b", query or "", re.I):
+        from eda_mcp_client.web.query_resolver import _plan_get_query
+        plan = _plan_get_query(query)
+        if plan:
+            if plan.tool_calls:
+                return plan.tool_calls
+            if plan.suggestions:
+                return [{"id": "suggestions", "name": "_suggestions", "arguments": {
+                    "suggestions": [{"resource_type": s.resource_type, "label": s.label, "hint": s.hint, "command": s.command} for s in plan.suggestions],
+                    "query": query,
+                }}]
     if "transaction" in q and any(w in q for w in ("list", "show", "recent", "failed", "all")):
         return [{"id": "auto-txn", "name": "list_eda_transactions", "arguments": {"limit": 50}}]
     return []

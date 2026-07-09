@@ -1,0 +1,42 @@
+# Template field-level RBAC for the MCP web UI.
+# Matched Keycloak groups are unioned; any group with editable: "*" grants full edit.
+#
+# Enable with:
+#   EDA_FIELD_POLICY_ENABLED=true
+# or by placing this file at the default path (field_policies.yaml).
+
+templates:
+  virtualnetwork:
+    groups:
+      default:
+        editable: ["*"]
+      eda-admin:
+        editable: "*"
+      eda-admins:
+        editable: "*"
+      admin:
+        editable: "*"
+      eda-operator:
+        editable:
+          - profile
+          - name
+          - namespace
+          - vlan_id
+          - vlan_name
+          - interface_selectors
+          - vlan_filter
+          - vlan_qos
+          - vlan_egress_filter
+          - vlan_egress_qos
+      eda-operators:
+        editable:
+          - profile
+          - name
+          - namespace
+          - vlan_id
+          - vlan_name
+          - interface_selectors
+          - vlan_filter
+          - vlan_qos
+          - vlan_egress_filter
+          - vlan_egress_qos

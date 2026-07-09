@@ -5,6 +5,7 @@ description = "MCP client for Nokia Event-Driven Automation (EDA)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "PyYAML>=6.0",
     "fastapi>=0.115.0",
     "httpx>=0.28.1",
     "markdownify>=1.2.3",
@@ -16,6 +17,7 @@ dependencies = [
 [project.scripts]
 eda-mcp = "eda_mcp_client.cli:main"
 eda-mcp-web = "eda_mcp_client.web.app:main"
+eda-mcp-client = "eda_mcp_client.launcher:main"
 
 [build-system]
 requires = ["hatchling"]

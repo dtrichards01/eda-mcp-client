@@ -49,7 +49,14 @@ from eda_mcp_client.web.prompt_tools import (
     plan_prompt_prefetch,
     plan_vnet_template_prefetch,
 )
-from eda_mcp_client.web.query_resolver import resolve_prefetch_calls
+from eda_mcp_client.web.query_resolver import (
+    is_eda_query,
+    is_intentional_workflow_query,
+    is_transaction_validation_error,
+    resolve_prefetch_calls,
+    should_route_general_chat,
+    WORKFLOW_WRITE_TOOLS,
+)
 from eda_mcp_client.web.transaction_args import coerce_dry_run
 from eda_mcp_client.web.tool_router import (
     LOCAL_ONLY_TOOLS,
@@ -150,6 +157,12 @@ FINAL ANSWER FORMAT:
 - Use tables for nodes, transactions, alarms, and query results."""
 
 
+
+GENERAL_SYSTEM_PROMPT = """You are a helpful assistant in the Nokia EDA chat UI.
+Answer general questions directly in plain English (time, greetings, programming concepts, etc.).
+Do not call EDA MCP tools or trans-post-transaction for general knowledge.
+For EDA cluster operations (fabrics, vnets, workflows, resources), tell the user to ask using EDA commands like `show vnets` or `run create-fabric ...`."""
+
 EVAL_AFTER_TOOLS = (
     "[Agent step — interpret tool results above. "
     "In your next message: (1) summarize findings, (2) state if the user's question is fully answered, "
@@ -192,7 +205,7 @@ def infer_tool_hints(query: str) -> list[str]:
         hints.append(f'→ list_eda_resources(resource_type="{cr.key}") — list all {cr.label}s in a table')
     elif any(w in q for w in ("node", "toponode", "topo node", "nodes")):
         hints.append("→ list_eda_toponodes or list_eda_resources(resource_type=toponode)")
-    if any(w in q for w in ("transaction", "txn", "commit")):
+    if re.search(r"\b(?:transaction|txn|commit)\b", q):
         hints.append("→ list_eda_transactions or get_eda_transaction_detail — not get-transactions")
     if "namespace" in q and not cr:
         hints.append('→ list_eda_resources(resource_type="namespace")')
@@ -656,6 +669,43 @@ def mcp_tools_to_openai(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+LLM_EXCLUDED_TOOLS = WORKFLOW_WRITE_TOOLS | frozenset({
+    "run_eda_prompt",
+    "start_workflow",
+    "run_eda_workflow_definition",
+    "create_vnet_template",
+})
+
+
+def _local_tools_for_llm() -> list[dict[str, Any]]:
+    return [t for t in LOCAL_TOOLS if (t.get("function") or {}).get("name") not in LLM_EXCLUDED_TOOLS]
+
+
+def mcp_tools_to_openai_readonly(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """MCP tools exposed to the general EDA chat agent (read/query only)."""
+    out: list[dict[str, Any]] = []
+    skip = LOCAL_ONLY_TOOLS | {"list-eda-resources", "list-workflows", "eql"} | LLM_EXCLUDED_TOOLS
+    for tool in tools:
+        name = tool["name"]
+        if name in skip:
+            continue
+        schema = tool.get("inputSchema") or {"type": "object", "properties": {}}
+        desc = (tool.get("description") or tool.get("title") or name)[:2000]
+        out.append({
+            "type": "function",
+            "function": {"name": name, "description": desc, "parameters": schema},
+        })
+    return out
+
+
+def build_llm_tool_catalog(mcp_tools: list[dict[str, Any]], *, enable_web: bool) -> list[dict[str, Any]]:
+    """Tools for the EDA chat agent loop — excludes workflow writes and trans-post-transaction."""
+    catalog = _local_tools_for_llm() + mcp_tools_to_openai_readonly(mcp_tools)
+    if enable_web:
+        catalog.extend(WEB_TOOLS)
+    return catalog
+
+
 def build_tool_catalog(mcp_tools: list[dict[str, Any]], *, enable_web: bool) -> list[dict[str, Any]]:
     catalog = list(LOCAL_TOOLS) + mcp_tools_to_openai(mcp_tools)
     if enable_web:
@@ -720,28 +770,9 @@ async def fetch_url(url: str, *, verify_ssl: bool = True) -> str:
 
 
 def _tool_result_payload(result) -> dict[str, Any]:
-    content: list[dict[str, Any]] = []
-    for block in result.content:
-        if hasattr(block, "text"):
-            content.append({"type": "text", "text": block.text})
-        else:
-            content.append({"type": type(block).__name__, "value": str(block)})
+    from eda_mcp_client.web.tool_results import tool_result_payload
 
-    structured = result.structuredContent
-    if structured is None and content:
-        for block in content:
-            if block.get("type") == "text":
-                try:
-                    structured = json.loads(block["text"])
-                    break
-                except json.JSONDecodeError:
-                    pass
-
-    return {
-        "isError": result.isError,
-        "content": content,
-        "structuredContent": structured,
-    }
+    return tool_result_payload(result)
 
 
 def _is_external_tool(name: str) -> bool:
@@ -914,7 +945,9 @@ async def execute_tool(
 
 
     if name == "get_vnet_template_schema":
-        schema = template_schema()
+        from eda_mcp_client.web.field_policy import annotate_schema, get_request_groups
+
+        schema = annotate_schema("virtualnetwork", template_schema(), get_request_groups())
         return {
             "structuredContent": schema,
             "display": {
@@ -929,6 +962,14 @@ async def execute_tool(
     if name == "create_vnet_template":
         if client is None:
             raise RuntimeError("MCP client required for create_vnet_template")
+
+        from eda_mcp_client.web.field_policy import enforce_writable_args, get_request_groups
+
+        arguments = enforce_writable_args(
+            "virtualnetwork",
+            dict(arguments or {}),
+            get_request_groups(),
+        )
 
         async def _exec(c, tool_name: str, tool_args: dict[str, Any]):
             return await execute_tool(c, tool_name, tool_args, verify_ssl=verify_ssl)
@@ -1013,7 +1054,12 @@ async def execute_tool(
         if client is None:
             raise RuntimeError("MCP client required for trans-post-transaction")
         from eda_mcp_client.web.transaction_gateway import post_transaction
-        return await post_transaction(client, arguments)
+        try:
+            return await post_transaction(client, arguments)
+        except ValueError as exc:
+            if is_transaction_validation_error(exc):
+                raise ValueError(str(exc)) from exc
+            raise
 
     if client is None:
         raise RuntimeError(f"MCP client required for tool {name}")
@@ -1224,6 +1270,118 @@ async def _run_workflow_definition_tool(
     return {"structuredContent": result, "display": result.get("formatted_tables", [None])[0]}
 
 
+
+
+
+
+async def _fallback_to_general_chat(
+    config: ChatConfig,
+    user_messages: list[dict[str, str]],
+    *,
+    trace: list[dict[str, Any]] | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Fall back to general LLM chat instead of surfacing transaction validation errors."""
+    resp = await _run_general_chat(config, user_messages)
+    if trace:
+        resp["tool_trace"] = trace + resp.get("tool_trace", [])
+    if reason:
+        steps = list(resp.get("agent_steps") or [])
+        steps.insert(0, {
+            "round": 0,
+            "phase": "fallback",
+            "reasoning": reason,
+            "tools_planned": [],
+        })
+        resp["agent_steps"] = steps
+    return resp
+
+
+
+async def _run_general_chat(
+    config: "ChatConfig",
+    user_messages: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Answer non-EDA questions with the LLM only (optional web search). No workflow/transaction tools."""
+    general_tools = list(WEB_TOOLS) if config.enable_web else []
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": GENERAL_SYSTEM_PROMPT},
+        *user_messages,
+    ]
+    trace: list[dict[str, Any]] = []
+    reasoning_trace: list[dict[str, Any]] = []
+    agent_steps: list[dict[str, Any]] = []
+    allowed = frozenset({"web_search", "fetch_url"})
+
+    for round_idx in range(min(3, config.max_tool_rounds)):
+        data = await chat_completion(config, messages, general_tools, tool_choice="auto")
+        message = (data.get("choices") or [{}])[0].get("message") or {}
+        messages.append(message)
+        content = (message.get("content") or "").strip()
+        tool_calls = _tool_calls_from_message(message)
+        step: dict[str, Any] = {
+            "round": round_idx + 1,
+            "phase": "plan" if tool_calls else "answer",
+            "reasoning": content,
+            "tools_planned": [c["name"] for c in tool_calls if c.get("name")],
+        }
+        reasoning_trace.append({"round": round_idx + 1, "content": content, "tools": step["tools_planned"]})
+
+        if not tool_calls:
+            agent_steps.append(step)
+            return {
+                "reply": format_reply_markdown(content),
+                "reply_raw": content,
+                "messages": user_messages,
+                "tool_trace": trace,
+                "reasoning_trace": reasoning_trace,
+                "agent_steps": agent_steps,
+                "formatted_tables": [e["display"] for e in trace if e.get("display")],
+                "model": config.model,
+            }
+
+        agent_steps.append(step)
+        for call in tool_calls:
+            name = (call.get("name") or "").strip()
+            args = call.get("arguments") or {}
+            entry: dict[str, Any] = {"name": name, "arguments": args, "round": round_idx + 1}
+            if name not in allowed:
+                entry["error"] = (
+                    f"Tool `{name}` is not used for general questions. "
+                    "Answer directly or use web_search if enabled."
+                )
+                trace.append(entry)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id"),
+                    "content": json.dumps({"error": entry["error"]}),
+                })
+                continue
+            try:
+                result = await execute_tool(None, name, args, verify_ssl=config.verify_ssl)
+                entry["result"] = result
+                entry["display"] = format_tool_display(name, result)
+            except Exception as exc:  # noqa: BLE001
+                entry["error"] = format_error(exc)
+            trace.append(entry)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.get("id"),
+                "content": json.dumps(entry.get("result") or {"error": entry.get("error")}, default=str)[:12000],
+            })
+
+    return {
+        "reply": "I could not complete that general question. Please try again.",
+        "reply_raw": "",
+        "messages": user_messages,
+        "tool_trace": trace,
+        "reasoning_trace": reasoning_trace,
+        "agent_steps": agent_steps,
+        "formatted_tables": [e["display"] for e in trace if e.get("display")],
+        "model": config.model,
+    }
+
+
 async def run_chat(
     config: ChatConfig,
     user_messages: list[dict[str, str]],
@@ -1232,7 +1390,6 @@ async def run_chat(
     workflow_pending: dict[str, Any] | None = None,
     workflow_applied: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    tools = build_tool_catalog(mcp_tools, enable_web=config.enable_web)
     last_user = ""
     for m in reversed(user_messages):
         if m.get("role") == "user" and m.get("content"):
@@ -1267,6 +1424,19 @@ async def run_chat(
             resp["messages"] = user_messages
             resp["model"] = config.model
             return resp
+        resp = build_sync_failure_chat_response(
+            title="Could not undo transaction.",
+            error=(
+                "Revert/restore did not produce a result. Apply a workflow first, "
+                "or specify a transaction ID (e.g. `revert 4087` or `restore 4087`)."
+            ),
+            tools=["revert/restore"],
+            phase="undo",
+            reasoning="Undo applied workflow",
+        )
+        resp["messages"] = user_messages
+        resp["model"] = config.model
+        return resp
 
     if is_workflow_confirm_query(last_user):
         prior = user_messages[:-1] if len(user_messages) > 1 else []
@@ -1626,18 +1796,44 @@ async def run_chat(
                 entry["error"] = format_error(exc)
             trace.append(entry)
         displays = [e["display"] for e in trace if e.get("display")]
+        errors = [e for e in trace if e.get("error")]
+        if errors:
+            return {
+                "reply": f"**Query failed:** {errors[0]['error']}",
+                "reply_raw": "",
+                "messages": user_messages,
+                "tool_trace": trace,
+                "reasoning_trace": reasoning_trace,
+                "agent_steps": agent_steps,
+                "formatted_tables": displays,
+                "model": config.model,
+            }
         if trace and not any(e.get("error") for e in trace):
             if len(displays) > 1:
                 reply = "\n\n".join(
-                    f"**{d.get('title', 'Results')}** — {d.get('summary') or d.get('markdown', 'Done.')}"
+                    f"**{d.get('title', 'Results')}** ? {d.get('summary') or d.get('markdown', 'Done.')}"
                     for d in displays
                 )
             else:
                 d = displays[-1] if displays else {}
                 title = d.get("title", prefetch_calls[0]["name"])
                 summary = d.get("summary") or "Done."
-                reply = f"**{title}** — {summary}"
-            return {
+                reply = f"**{title}** ? {summary}"
+            extra_suggestions = []
+            if re.match(r"^\s*get\b", last_user or "", re.I):
+                from eda_mcp_client.web.query_resolver import plan_list_query
+                lp = plan_list_query(last_user)
+                if lp and lp.suggestions:
+                    extra_suggestions = [
+                        {
+                            "resource_type": s.resource_type,
+                            "label": s.label,
+                            "hint": s.hint,
+                            "command": s.command,
+                        }
+                        for s in lp.suggestions
+                    ]
+            out = {
                 "reply": reply,
                 "reply_raw": "",
                 "messages": user_messages,
@@ -1647,7 +1843,18 @@ async def run_chat(
                 "formatted_tables": displays,
                 "model": config.model,
             }
+            if extra_suggestions:
+                out["suggestions"] = extra_suggestions
+            return out
 
+
+    if should_route_general_chat(
+        last_user,
+        user_messages,
+        prefetch_calls,
+        workflow_agent=workflow_agent,
+    ):
+        return await _run_general_chat(config, user_messages)
 
     trace: list[dict[str, Any]] = list(workflow_trace)
     reasoning_trace: list[dict[str, Any]] = []
@@ -1665,7 +1872,8 @@ async def run_chat(
         choice_tool = "auto"
         if (workflow_agent or config.is_full_agent) and round_idx == 0 and not any(e.get('round', 0) > 0 for e in trace):
             choice_tool = "required"
-        data = await chat_completion(config, messages, tools, tool_choice=choice_tool)
+        agent_tools = tools if workflow_agent else build_llm_tool_catalog(mcp_tools, enable_web=config.enable_web)
+        data = await chat_completion(config, messages, agent_tools, tool_choice=choice_tool)
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         messages.append(message)
@@ -1757,6 +1965,30 @@ async def run_chat(
             args = call["arguments"] or {}
             from eda_mcp_client.web.tool_router import normalize_tool_call as _normalize_tool_call
             name, args = _normalize_tool_call(name, args)
+            if name in LLM_EXCLUDED_TOOLS and not workflow_agent:
+                if not is_intentional_workflow_query(last_user, user_messages):
+                    return await _fallback_to_general_chat(
+                        config,
+                        user_messages,
+                        trace=trace,
+                        reason=(
+                            f"Blocked workflow write tool `{name}` for a non-workflow query; "
+                            "falling back to general chat."
+                        ),
+                    )
+                entry = {
+                    "name": name,
+                    "arguments": args,
+                    "round": round_idx + 1,
+                    "error": f"Tool `{name}` is not available in this chat mode.",
+                }
+                trace.append(entry)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id"),
+                    "content": json.dumps({"error": entry["error"]}),
+                })
+                continue
             if (
                 name in ("create_vnet_template", "trans-post-transaction")
                 and _trace_dry_run_success(trace)
@@ -1844,6 +2076,18 @@ async def run_chat(
             except Exception as exc:  # noqa: BLE001
                 entry["error"] = format_error(exc)
                 result_text = json.dumps({"error": format_error(exc)})
+                if (
+                    not workflow_agent
+                    and name in ("trans-post-transaction", *WORKFLOW_WRITE_TOOLS)
+                    and is_transaction_validation_error(entry["error"])
+                    and not is_intentional_workflow_query(last_user, user_messages)
+                ):
+                    return await _fallback_to_general_chat(
+                        config,
+                        user_messages,
+                        trace=trace + [entry],
+                        reason="Transaction validation failed for a general query; using general chat.",
+                    )
             trace.append(entry)
             messages.append({
                 "role": "tool",

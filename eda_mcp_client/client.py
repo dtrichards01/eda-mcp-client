@@ -16,11 +16,20 @@ from eda_mcp_client.auth import EdaAuthConfig, TokenProvider, create_http_client
 class EdaMcpClient:
     """Connect to the EDA MCP server at {host}/core/mcp."""
 
-    def __init__(self, config: EdaAuthConfig | None = None, *, shared_auth: bool = True) -> None:
+    def __init__(
+        self,
+        config: EdaAuthConfig | None = None,
+        *,
+        shared_auth: bool = True,
+        token_provider: TokenProvider | None = None,
+    ) -> None:
         self._config = config
-        self._token_provider = (
-            get_shared_token_provider(config) if shared_auth else TokenProvider(config)
-        )
+        if token_provider is not None:
+            self._token_provider = token_provider
+        else:
+            self._token_provider = (
+                get_shared_token_provider(config) if shared_auth else TokenProvider(config)
+            )
         self._http_client: httpx.AsyncClient | None = None
         self._session: ClientSession | None = None
 

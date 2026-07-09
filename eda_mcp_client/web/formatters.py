@@ -36,15 +36,9 @@ def _table_display(title: str, headers: list[str], rows: list[list[str]], summar
 
 
 def _extract_rows(result: Any) -> list[dict[str, Any]]:
-    if isinstance(result, dict):
-        if isinstance(result.get("preview"), list):
-            return [r for r in result["preview"] if isinstance(r, dict)]
-        data = result.get("structuredContent") or result
-        if isinstance(data, dict) and isinstance(data.get("data"), list):
-            return [r for r in data["data"] if isinstance(r, dict)]
-        if isinstance(result.get("transactions"), list):
-            return [r for r in result["transactions"] if isinstance(r, dict)]
-    return []
+    from eda_mcp_client.web.tool_results import rows_from_tool_result
+
+    return rows_from_tool_result(result)
 
 
 def _toponode_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:

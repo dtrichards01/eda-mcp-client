@@ -126,6 +126,71 @@ uv run eda-mcp-web
 
 Open **http://127.0.0.1:8080** in your browser. The UI lists tools, resources, and prompts, and runs MCP calls using credentials from `.env` (with auto-refresh).
 
+### Web human login (Keycloak)
+
+By default the web UI uses the **service account** credentials from `.env` (`EDA_MCP_USER` / `EDA_MCP_PASS` or `EDA_TOKEN`). Every browser session shares the same EDA identity and RBAC.
+
+Enable **human login** when operators should sign in with their own Keycloak accounts so MCP calls run under **per-user EDA RBAC** (groups/roles from the user JWT).
+
+| Mode | When to use |
+|------|-------------|
+| Service account (default) | Local dev, automation, single shared operator |
+| Human login (`EDA_WEB_AUTH=true`) | Shared web UI where each user acts as themselves |
+
+#### Environment variables
+
+```bash
+export EDA_WEB_AUTH=true
+export EDA_WEB_CLIENT_ID=eda-mcp
+export EDA_WEB_CLIENT_SECRET=<Keycloak client secret>
+export EDA_WEB_REDIRECT_URI=http://127.0.0.1:8080/api/auth/callback
+```
+
+`EDA_WEB_CLIENT_ID` and `EDA_WEB_CLIENT_SECRET` fall back to `EDA_MCP_CLIENT_ID` / `EDA_MCP_CLIENT_SECRET` when unset.
+
+`EDA_HOST` and `EDA_VERIFY_SSL` are still required (they locate the EDA Keycloak realm via the httpproxy).
+
+#### Keycloak redirect URI
+
+In the Keycloak client used for the web UI, add this **Valid redirect URI** (must match `EDA_WEB_REDIRECT_URI` exactly):
+
+```
+http://127.0.0.1:8080/api/auth/callback
+```
+
+For remote access, use your public UI origin, e.g. `https://eda-ui.example.com/api/auth/callback`.
+
+The client must allow the **authorization code** grant and have the redirect URI registered.
+
+#### Login
+
+**OAuth redirect only** (`EDA_WEB_LOGIN_MODE=oauth`, default):
+
+1. Click **Log in** in the header
+2. Browser redirects to Keycloak
+3. After sign-in, returns to `/api/auth/callback` and sets session cookie
+
+Password form login is disabled in production mode. Set `EDA_WEB_LOGIN_MODE=password` only for local dev.
+
+#### Template field-level RBAC
+
+On top of EDA roles, restrict which template fields each Keycloak group may edit (all fields remain visible).
+
+```bash
+EDA_FIELD_POLICY_ENABLED=true
+```
+
+Policy file: `eda_mcp_client/web/field_policies.yaml` — see [docs/RBAC.md](docs/RBAC.md).
+
+#### Behavior
+
+- When `EDA_WEB_AUTH=true`, `/api/*` routes (except `/api/auth/*` and `/api/status`) return **401** until the user is logged in.
+- `/api/status` reports `auth.logged_in` and shows `connected: false` with `error: "Login required"` when auth is enabled but there is no session.
+- Each logged-in user gets their own `TokenProvider`; EDA tool calls use that user's access token (and refresh token), so EDA enforces that user's permissions.
+- `POST /api/auth/logout` clears the session cookie.
+
+
+
 ### Transactions
 
 ```bash
@@ -152,3 +217,18 @@ CHAT_MODEL=qwen2.5:7b
 
 - [Architecture](docs/ARCHITECTURE.md) — system design, MCP tools, chat flows, API endpoints, configuration
 - [Testing](docs/TESTING.md) — test suite guide, patterns, and how to run tests
+
+## Template field-level RBAC
+
+On top of EDA Role/ClusterRole, the MCP web UI can restrict which template fields each Keycloak group may edit (all fields remain visible).
+
+
+
+Policy file shape (ield_policies.yaml):
+
+- 	emplates.virtualnetwork.groups.<group>.editable — field names or *
+- Matching groups are unioned; eda-admin / * grants full edit
+- eda-operator example: VLAN-related fields only
+
+Enforced server-side on preview, dry-run, confirm (via dry-run args), and chat create_vnet_template.
+

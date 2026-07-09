@@ -72,6 +72,10 @@ eda_mcp_client/
     ├── app.py           # FastAPI routes and static UI
     ├── chat.py          # LLM chat agent with tool execution
     ├── session.py       # Short-lived MCP connection helper
+    ├── auth_session.py  # Human Keycloak login and sessions
+    ├── request_context.py  # Per-request FastAPI context
+    ├── field_policy.py  # Template field-level RBAC
+    ├── field_policies.yaml  # Default field edit policies
     ├── tool_router.py   # Tool name normalization and auto-routing
     ├── query_resolver.py# Natural-language query to prefetch plans
     ├── workflow_executor.py  # Deterministic workflow execution
@@ -355,3 +359,35 @@ See `.env.example` for all variables. Key settings:
 3. **Unvalidated MCP for writes** — Avoid SDK retry that creates duplicate transactions
 4. **Prefetch for reliability** — Deterministic routing reduces LLM hallucination of tool names
 5. **Short-lived sessions** — Each web request opens its own MCP connection via `with_client()`
+
+## Authentication and RBAC
+
+See **[RBAC.md](RBAC.md)** for the full design (human login, EDA RBAC, template field policies).
+
+### Web auth components (added)
+
+```
+eda_mcp_client/web/
+├── auth_session.py      # Keycloak OAuth, sessions, token refresh
+├── request_context.py   # Per-request context for with_client()
+├── field_policy.py      # Template field-level RBAC engine
+├── field_policies.yaml  # Default group → editable fields policy
+└── session.py           # Resolves per-user TokenProvider
+```
+
+When `EDA_WEB_AUTH=true`, the web layer sits in front of MCP calls:
+
+```mermaid
+flowchart LR
+    Browser -->|cookie| Web[FastAPI]
+    Web --> AuthMW[auth middleware]
+    AuthMW --> Session[auth_session]
+    Session --> TP[TokenProvider per user]
+    TP --> MCP[EdaMcpClient]
+    MCP --> EDA[EDA /core/mcp]
+    Web --> FP[field_policy]
+    FP --> TMPL[VirtualNetwork template]
+```
+
+Template writes pass through `field_policy.enforce_writable_args()` before dry-run/confirm.
+

@@ -444,25 +444,32 @@ def trace_has_successful_dry_run(trace: list[dict[str, Any]] | None) -> dict[str
 def _transaction_id(result: Any) -> int | None:
     if not isinstance(result, dict):
         return None
-    sc = result.get("structuredContent") or result
-    if isinstance(sc, dict):
-        for key in ("transactionId", "id", "transaction_id"):
-            val = sc.get(key)
+
+    def _extract(obj: Any) -> int | None:
+        if not isinstance(obj, dict):
+            return None
+        for key in ("transactionId", "id", "transaction_id", "newTransactionId"):
+            val = obj.get(key)
             if val is not None:
                 try:
                     return int(val)
                 except (TypeError, ValueError):
                     pass
-        data = sc.get("data")
-        if isinstance(data, dict):
-            for key in ("transactionId", "id"):
-                val = data.get(key)
-                if val is not None:
-                    try:
-                        return int(val)
-                    except (TypeError, ValueError):
-                        pass
-    return None
+        for nested_key in ("data", "results", "result"):
+            nested = obj.get(nested_key)
+            if isinstance(nested, dict):
+                tid = _extract(nested)
+                if tid is not None:
+                    return tid
+            elif isinstance(nested, list):
+                for item in nested:
+                    tid = _extract(item)
+                    if tid is not None:
+                        return tid
+        return None
+
+    sc = result.get("structuredContent") or result
+    return _extract(sc) if isinstance(sc, dict) else None
 
 
 
@@ -586,6 +593,8 @@ APPLIED_MARK_RE = re.compile(
     re.I,
 )
 
+APPLY_MARK_RE = re.compile(r"\*\*Applied\*\*|Applied fabric", re.I)
+
 REVERT_HINT_RE = re.compile(r"Reply\s+\*\*revert\*\*", re.I)
 
 FABRIC_APPLIED_RE = re.compile(
@@ -637,7 +646,7 @@ def assistant_has_pending_dry_run(content: str) -> bool:
 
 def assistant_has_applied_workflow(content: str) -> bool:
     text = content or ""
-    return bool(APPLIED_MARK_RE.search(text) and APPLIED_TX_RE.search(text))
+    return bool(APPLY_MARK_RE.search(text) and APPLIED_TX_RE.search(text))
 
 
 def find_pending_workflow_from_messages(
@@ -752,9 +761,7 @@ def find_applied_workflow_from_messages(
         if msg.get("role") != "assistant":
             continue
         content = msg.get("content") or ""
-        if assistant_has_applied_workflow(content) and (
-            REVERT_HINT_RE.search(content) or "**Applied**" in content
-        ):
+        if assistant_has_applied_workflow(content):
             applied_assistant = content
             break
     if not applied_assistant:
@@ -889,7 +896,7 @@ async def undo_transaction_by_id(
         "result": tx_result,
         "error": _err(tx_result),
     })
-    tx_err = _err(tx_result)
+    tx_err = _err(tx_result) if tx_result.get("isError") else None
     ctx = applied or {}
     if isinstance(tx_result, dict) and (tx_result.get("isError") or tx_err):
         if (
@@ -974,7 +981,24 @@ async def try_undo_workflow_applied(
         prior = user_messages[:-1] if len(user_messages) > 1 else []
         applied = workflow_applied or find_applied_workflow_from_messages(prior)
         if not applied:
-            return None
+            action = "restore" if restore else "revert"
+            return await build_failure_chat_response(
+                client,
+                title=f"Could not {action} transaction.",
+                outcome={
+                    "ok": False,
+                    "error": (
+                        "No applied transaction in this chat session. "
+                        "Run a workflow and confirm it first, or specify an ID "
+                        "(e.g. `revert 4087` or `restore 4087`)."
+                    ),
+                    "trace": [],
+                    "action": action,
+                },
+                tools=[f"rest:/core/transaction/v2/{action}"],
+                phase=action,
+                reasoning=f"Undo workflow ({action})",
+            )
         outcome = await undo_applied_workflow(client, applied, restore=restore)
     trace = outcome.get("trace") or []
     action = outcome.get("action") or ("restore" if restore else "revert")
