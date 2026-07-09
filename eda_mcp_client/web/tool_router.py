@@ -230,7 +230,7 @@ def auto_tool_calls_for_query(query: str) -> list[dict[str, Any]]:
                     "suggestions": [{"resource_type": s.resource_type, "label": s.label, "hint": s.hint, "command": s.command} for s in plan.suggestions],
                     "query": query,
                 }}]
-    if "transaction" in q and any(w in q for w in ("list", "show", "recent", "failed", "all")):
+    if re.search(r"\btransaction(s)?\b", q) and re.search(r"\b(list|show|recent|failed|all)\b", q):
         return [{"id": "auto-txn", "name": "list_eda_transactions", "arguments": {"limit": 50}}]
     return []
 

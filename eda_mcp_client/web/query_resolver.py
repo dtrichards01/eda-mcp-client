@@ -545,15 +545,15 @@ def is_intentional_workflow_query(query: str, prior_messages: list[dict] | None 
     if not qn:
         return False
     if (
-        is_workflow_confirm_query(qn)
-        or is_workflow_undo_query(qn)
+        is_workflow_undo_query(qn)
         or parse_transaction_undo_command(qn)
         or plan_prompt_prefetch(qn)
         or plan_vnet_template_prefetch(qn)
     ):
         return True
     prior = prior_messages or []
-    if prior and find_pending_workflow_from_messages(prior) and is_workflow_confirm_query(qn):
+    pending = find_pending_workflow_from_messages(prior) if prior else None
+    if pending and is_workflow_confirm_query(qn):
         return True
     return False
 
@@ -591,6 +591,64 @@ _EDA_KEYWORD_RE = re.compile(
 )
 
 
+
+_AFFIRMATIVE_REPLY_RE = re.compile(
+    r"^(yes|yeah|yep|sure|ok|okay|please|please do|go ahead|do it|search)$",
+    re.I,
+)
+
+_WEB_SEARCH_OFFER_RE = re.compile(
+    r"(web\s*search|search the web|look\s+it\s+up|search for|latest updates|sports news)",
+    re.I,
+)
+
+
+def _last_assistant_message(prior_messages: list[dict] | None) -> str:
+    if not prior_messages:
+        return ""
+    for msg in reversed(prior_messages):
+        if (msg.get("role") or "").lower() == "assistant":
+            return str(msg.get("content") or "")
+    return ""
+
+
+def _prior_user_question(prior_messages: list[dict] | None) -> str:
+    """Most recent user message before the latest reply (skip short affirmatives)."""
+    if not prior_messages:
+        return ""
+    users = [
+        str(m.get("content") or "").strip()
+        for m in prior_messages
+        if (m.get("role") or "").lower() == "user"
+    ]
+    if len(users) >= 2:
+        return users[-2]
+    return users[-1] if users else ""
+
+
+def is_affirmative_web_search_followup(
+    query: str,
+    prior_messages: list[dict] | None = None,
+) -> bool:
+    qn = (query or "").strip()
+    if not _AFFIRMATIVE_REPLY_RE.match(qn):
+        return False
+    assistant = _last_assistant_message(prior_messages)
+    if not assistant:
+        return False
+    return bool(_WEB_SEARCH_OFFER_RE.search(assistant))
+
+
+def plan_web_search_followup(
+    query: str,
+    prior_messages: list[dict] | None = None,
+) -> dict[str, str] | None:
+    if not is_affirmative_web_search_followup(query, prior_messages):
+        return None
+    topic = _prior_user_question(prior_messages) or query
+    return {"query": topic}
+
+
 def is_eda_query(query: str, prior_messages: list[dict] | None = None) -> bool:
     """True when the query should use EDA tools, prefetch, or workflow paths."""
     q = (query or "").strip()
@@ -611,8 +669,12 @@ def is_eda_query(query: str, prior_messages: list[dict] | None = None) -> bool:
     )
 
     qn = normalize_run_query(q)
+    if is_affirmative_web_search_followup(qn, prior_messages):
+        return False
+    from eda_mcp_client.web.workflow_executor import find_pending_workflow_from_messages as _fpw
+    pending = _fpw(prior_messages) if prior_messages else None
     if (
-        is_workflow_confirm_query(qn)
+        (pending and is_workflow_confirm_query(qn))
         or is_workflow_undo_query(qn)
         or parse_transaction_undo_command(qn)
         or plan_prompt_prefetch(qn)

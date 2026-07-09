@@ -159,7 +159,9 @@ FINAL ANSWER FORMAT:
 
 
 GENERAL_SYSTEM_PROMPT = """You are a helpful assistant in the Nokia EDA chat UI.
-Answer general questions directly in plain English (time, greetings, programming concepts, etc.).
+Answer general questions directly in plain English (time, greetings, sports, news, programming, etc.).
+Use web_search for current events or facts you do not know; use fetch_url only on URLs returned by web_search.
+Never guess documentation URLs (do not invent github.com/Nokia paths).
 Do not call EDA MCP tools or trans-post-transaction for general knowledge.
 For EDA cluster operations (fabrics, vnets, workflows, resources), tell the user to ask using EDA commands like `show vnets` or `run create-fabric ...`."""
 
@@ -1301,6 +1303,8 @@ async def _fallback_to_general_chat(
 async def _run_general_chat(
     config: "ChatConfig",
     user_messages: list[dict[str, str]],
+    *,
+    force_web_search_query: str | None = None,
 ) -> dict[str, Any]:
     """Answer non-EDA questions with the LLM only (optional web search). No workflow/transaction tools."""
     general_tools = list(WEB_TOOLS) if config.enable_web else []
@@ -1309,6 +1313,29 @@ async def _run_general_chat(
         *user_messages,
     ]
     trace: list[dict[str, Any]] = []
+    if force_web_search_query and config.enable_web:
+        try:
+            search_result = await web_search(force_web_search_query)
+            trace.append({
+                "name": "web_search",
+                "arguments": {"query": force_web_search_query},
+                "round": 0,
+                "result": search_result,
+            })
+            messages.append({
+                "role": "system",
+                "content": (
+                    f"Web search results for: {force_web_search_query}\n"
+                    f"{json.dumps(search_result, default=str)[:12000]}"
+                ),
+            })
+        except Exception as exc:  # noqa: BLE001
+            trace.append({
+                "name": "web_search",
+                "arguments": {"query": force_web_search_query},
+                "round": 0,
+                "error": format_error(exc),
+            })
     reasoning_trace: list[dict[str, Any]] = []
     agent_steps: list[dict[str, Any]] = []
     allowed = frozenset({"web_search", "fetch_url"})
@@ -1437,6 +1464,24 @@ async def run_chat(
         resp["messages"] = user_messages
         resp["model"] = config.model
         return resp
+
+    from eda_mcp_client.web.query_resolver import (
+        is_affirmative_web_search_followup,
+        plan_web_search_followup,
+        should_route_general_chat,
+    )
+
+    prior_for_route = user_messages[:-1] if len(user_messages) > 1 else []
+    if is_affirmative_web_search_followup(last_user, prior_for_route):
+        search = plan_web_search_followup(last_user, prior_for_route)
+        return await _run_general_chat(
+            config,
+            user_messages,
+            force_web_search_query=(search or {}).get("query"),
+        )
+
+    if should_route_general_chat(last_user, prior_for_route, [], workflow_agent=False):
+        return await _run_general_chat(config, user_messages)
 
     if is_workflow_confirm_query(last_user):
         prior = user_messages[:-1] if len(user_messages) > 1 else []
