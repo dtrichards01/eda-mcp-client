@@ -7,6 +7,7 @@ from builtins import BaseExceptionGroup
 import asyncio
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -158,6 +159,12 @@ async def _run(args: argparse.Namespace) -> int:
             _print_json(detail)
             return 1 if detail.get("isError") else 0
 
+
+        if args.command == "monitor":
+            from eda_mcp_client.alarm_monitor.cli import _run_monitor
+
+            return await _run_monitor(args)
+
         if args.command == "get-prompt":
             arguments = json.loads(args.arguments) if args.arguments else {}
             result = await client.get_prompt(args.name, arguments)
@@ -179,6 +186,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="MCP client for Nokia Event-Driven Automation (EDA)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+
+    monitor = subparsers.add_parser("monitor", help="Poll EDA alarms and auto-trigger workflows")
+    monitor.add_argument("--config", type=Path, help="Path to alarm monitor YAML/JSON config")
+    monitor.add_argument("--interval", type=int, help="Poll interval in seconds")
+    monitor.add_argument("--cooldown", type=int, help="Dedupe cooldown in seconds")
+    monitor.add_argument("--dry-run", action="store_true", help="Dry-run workflows")
+    monitor.add_argument("--once", action="store_true", help="Poll once and exit")
+    monitor.add_argument("--print-config", action="store_true", help="Print example config and exit")
+    monitor.add_argument("-v", "--verbose", action="store_true")
 
     subparsers.add_parser("list-tools", help="List registered MCP tools")
     subparsers.add_parser("list-resources", help="List MCP resources and templates")

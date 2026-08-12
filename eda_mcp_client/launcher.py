@@ -13,12 +13,13 @@ from eda_mcp_client.paths import install_root
 def load_env() -> None:
     from dotenv import load_dotenv
 
+    # override=True: project .env must win over stale shell exports (OAuth login loops).
     root = install_root()
     for candidate in (root / ".env", Path.cwd() / ".env"):
         if candidate.is_file():
-            load_dotenv(candidate)
+            load_dotenv(candidate, override=True)
             return
-    load_dotenv()
+    load_dotenv(override=True)
 
 
 def run_web(host: str, port: int) -> None:
@@ -26,8 +27,18 @@ def run_web(host: str, port: int) -> None:
 
     from eda_mcp_client.web.app import app
 
+    ssl_cert = (os.getenv("EDA_MCP_WEB_SSL_CERT") or "").strip()
+    ssl_key = (os.getenv("EDA_MCP_WEB_SSL_KEY") or "").strip()
+    kwargs: dict = {"host": host, "port": port, "reload": False}
+    if ssl_cert and ssl_key:
+        kwargs["ssl_certfile"] = ssl_cert
+        kwargs["ssl_keyfile"] = ssl_key
+        password = (os.getenv("EDA_MCP_WEB_SSL_KEY_PASSWORD") or "").strip()
+        if password:
+            kwargs["ssl_keyfile_password"] = password
+
     # Import app object directly — required for PyInstaller one-file builds.
-    uvicorn.run(app, host=host, port=port, reload=False)
+    uvicorn.run(app, **kwargs)
 
 
 def run_cli(argv: list[str]) -> None:
@@ -49,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     web = sub.add_parser("web", help="Start the FastAPI web UI")
     web.add_argument("--host", default=default_host, help=f"Bind address (default: {default_host})")
-    web.add_argument("--port", type=int, default=default_port, help=f"HTTP port (default: {default_port})")
+    web.add_argument("--port", type=int, default=default_port, help=f"Port (default: {default_port}; use with EDA_MCP_WEB_SSL_* for HTTPS)")
 
     cli = sub.add_parser("cli", help="Run the MCP CLI (list-tools, call-tool, …)")
     cli.add_argument("args", nargs=argparse.REMAINDER, help="CLI arguments")

@@ -214,12 +214,18 @@ class TokenProvider:
                 return bundle
             except httpx.HTTPStatusError as exc:
                 self._bundle = None
-                if exc.response.status_code == 401:
-                    raise ValueError(
-                        "EDA Keycloak rejected the refresh token (401 Unauthorized). "
-                        "Update EDA credentials in .env (password grant or a fresh EDA_TOKEN) "
-                        "and restart eda-mcp-web."
-                    ) from exc
+                if exc.response.status_code in (400, 401):
+                    url = str(exc.request.url).lower()
+                    if "keycloak" in url or "openid-connect/token" in url:
+                        raise ValueError(
+                            "Session expired. Please sign in again."
+                        ) from exc
+                    if exc.response.status_code == 401:
+                        raise ValueError(
+                            "EDA Keycloak rejected the refresh token (401 Unauthorized). "
+                            "Update EDA credentials in .env (password grant or a fresh EDA_TOKEN) "
+                            "and restart eda-mcp-web."
+                        ) from exc
             except httpx.HTTPError:
                 self._bundle = None
 

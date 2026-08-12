@@ -6,6 +6,7 @@ from eda_mcp_client.web.query_resolver import (
     is_affirmative_web_search_followup,
     is_eda_query,
     is_intentional_workflow_query,
+    plan_immediate_web_search,
     plan_web_search_followup,
     should_route_general_chat,
 )
@@ -52,6 +53,32 @@ class TestGeneralChatRouting(unittest.TestCase):
         ]
         self.assertTrue(is_intentional_workflow_query("yes", prior))
 
+    def test_immediate_web_search_heuristic(self) -> None:
+        q = "which teams are in the worldcup quarter finals"
+        self.assertEqual(plan_immediate_web_search(q), q)
+        self.assertIsNone(plan_immediate_web_search("what is 2+2"))
+        self.assertIsNone(plan_immediate_web_search("hi"))
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_web_search_instruction_mentions_no_cutoff():
+    from eda_mcp_client.web.chat import GENERAL_SYSTEM_PROMPT, WEB_SEARCH_ANSWER_INSTRUCTION
+
+    assert "cutoff" in GENERAL_SYSTEM_PROMPT.lower() or "training" in GENERAL_SYSTEM_PROMPT.lower()
+    assert "cutoff" in WEB_SEARCH_ANSWER_INSTRUCTION.lower()
+    assert "web search" in WEB_SEARCH_ANSWER_INSTRUCTION.lower()
+
+
+def test_strip_knowledge_cutoff_boilerplate():
+    from eda_mcp_client.web.formatters import strip_knowledge_cutoff_boilerplate
+
+    raw = (
+        "Argentina and France are in the quarter-finals. "
+        "My knowledge cutoff is October 2023, so I cannot provide current information."
+    )
+    out = strip_knowledge_cutoff_boilerplate(raw)
+    assert "October 2023" not in out
+    assert "Argentina" in out

@@ -24,6 +24,7 @@ class PrefetchPlan:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     suggestions: list[Suggestion] = field(default_factory=list)
     ambiguous: bool = False
+    reason: str = ""
 
 
 def _has_token(q: str, token: str) -> bool:
@@ -128,6 +129,27 @@ def format_suggestions_markdown(suggestions: list[Suggestion], preamble: str = "
     return "\n".join(lines)
 
 
+def allocation_pool_suggestions_from_display(display: dict) -> list[Suggestion]:
+    """Build per-pool chips after a full Resource Allocations table."""
+    if not display or display.get("type") != "table":
+        return []
+    headers = display.get("headers") or []
+    try:
+        pool_idx = headers.index("Pool")
+    except ValueError:
+        return []
+    seen: list[str] = []
+    for row in display.get("rows") or []:
+        if pool_idx < len(row):
+            val = str(row[pool_idx] or "").strip()
+            if val and val not in seen:
+                seen.append(val)
+    return [
+        Suggestion("allocations", pool, pool, command=f"show {pool} allocations")
+        for pool in seen[:12]
+    ]
+
+
 def _match_cr_token(query: str) -> "CRDefinition | None":
     """Find CR type in query without requiring list verbs."""
     if not query:
@@ -146,6 +168,8 @@ def _match_cr_token(query: str) -> "CRDefinition | None":
             ):
                 continue
             if a == "service" and "router" not in q:
+                continue
+            if a in ("filter", "filters") and _FILTER_VERB_RE.search(q):
                 continue
             if a in ("interface", "interfaces") and any(
                 x in q for x in ("breakout", "default", "ospf", "bgp", "system", "irb", "edge", "mpls", "ldp", "routed", "bridge")
@@ -250,6 +274,21 @@ def _list_query_targets_type(query: str, cr: "CRDefinition") -> bool:
             return True
     return False
 
+def _is_cr_type_name(name: str) -> bool:
+    """True when token is a resource-type alias, not an instance name."""
+    n = (name or "").strip().lower()
+    if not n:
+        return False
+    for cr in CR_CATALOG:
+        tokens = {cr.key.lower(), cr.kind.lower(), cr.label.lower()}
+        tokens.update(a.lower() for a in cr.aliases)
+        if n in tokens:
+            return True
+        if n.endswith("s") and n[:-1] in tokens:
+            return True
+    return False
+
+
 def _extract_detail_name(query: str) -> str | None:
     """Pull instance name from detail-style phrasing."""
     skip = {"detail", "details", "for", "show", "the", "a", "an", "me", "all", "every"}
@@ -257,10 +296,16 @@ def _extract_detail_name(query: str) -> str | None:
         m = pat.search(query or "")
         if m:
             name = m.group(1)
-            if name.lower() not in skip:
+            if name.lower() not in skip and not _is_cr_type_name(name):
                 return name
     filters = parse_query_filters(query)
-    return filters.name
+    if filters.name and not _is_cr_type_name(filters.name):
+        return filters.name
+    from eda_mcp_client.web.services_overview import parse_services_overview_filters
+    svc_name = parse_services_overview_filters(query).name
+    if svc_name:
+        return svc_name
+    return filters.name if filters.name else None
 
 
 
@@ -349,8 +394,33 @@ def _extract_resource_name(query: str, cr: "CRDefinition") -> str | None:
     # Bare k8s-style name when query is short (follow-up: "leaf-fabric-1")
     stripped = query.strip()
     if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{1,62}", stripped):
+        if _is_field_token(stripped):
+            return None
         return stripped
     return None
+
+
+_FIELD_TOKEN_NAMES = frozenset({
+    "vni", "evi", "esi", "asn", "vlan", "bd", "vnet", "vn", "mac", "fdb",
+})
+
+
+def _is_field_token(name: str | None) -> bool:
+    return bool(name) and name.strip().lower() in _FIELD_TOKEN_NAMES
+
+
+def _is_field_query(query: str) -> bool:
+    """True when the query is about EVI/VNI/field values, not a named resource."""
+    from eda_mcp_client.web.eql_compose import parse_requested_fields
+
+    q = (query or "").strip().lower()
+    if parse_requested_fields(query):
+        return True
+    if re.fullmatch(r"(?:evi|vni|esi|asn)\b", q):
+        return True
+    if re.search(r"\b(?:evi|vni|esi)\b", q) and re.search(r"\b(?:one|single|same)\s+table\b", q):
+        return True
+    return False
 
 
 _POST_CR_STOPWORDS = frozenset({
@@ -376,6 +446,23 @@ def plan_detail_query(query: str) -> PrefetchPlan | None:
         return None
     if _is_workflow_confirm(query):
         return None
+    from eda_mcp_client.web.fabric_detail import plan_fabric_detail_tool_call
+    from eda_mcp_client.web.cr_detail import plan_cr_detail_tool_call
+
+    fabric_detail = plan_fabric_detail_tool_call(query)
+    if fabric_detail:
+        reason = fabric_detail.pop("_reason", "")
+        plan = PrefetchPlan(tool_calls=[fabric_detail])
+        if reason:
+            plan.suggestions = []
+        return plan
+
+    cr_detail = plan_cr_detail_tool_call(query)
+    if cr_detail:
+        return PrefetchPlan(tool_calls=[cr_detail])
+
+    if _is_field_query(query):
+        return None
     # EQL field views take precedence
     if match_eql_plans_from_query(query):
         return None
@@ -384,6 +471,8 @@ def plan_detail_query(query: str) -> PrefetchPlan | None:
         return None
     name = _extract_resource_name(query, cr)
     if not name:
+        return None
+    if _is_field_token(name):
         return None
     if name.lower() in _LIST_ALL_QUANTIFIER:
         return None
@@ -406,20 +495,135 @@ def plan_detail_query(query: str) -> PrefetchPlan | None:
 
 
 _COMBINE_HINTS = re.compile(
-    r"\b(combine|merge|join|together|both|single table|one table|put together)\b",
+    r"\b(?:combine|merge|join|together|both|single table|one table|same table|"
+    r"in one table|in a single table|one combined table|put together)\b",
     re.I,
 )
+
+_FILTER_VERB_RE = re.compile(r"\bfilter\s+(?:to|by|for)\b", re.I)
 
 
 def _fields_from_conversation(messages: list[dict] | None) -> list[str]:
     """Collect composable field keys mentioned in recent chat."""
-    text = " ".join((m.get("content") or "") for m in (messages or []))
-    order = ("evi", "vni")
-    found: list[str] = []
-    for f in order:
-        if re.search(rf"\b{re.escape(f)}\b", text, re.I):
-            found.append(f)
-    return found
+    from eda_mcp_client.web.eql_compose import fields_from_conversation
+
+    return fields_from_conversation(messages)
+
+
+_STATE_FOLLOWUP_RE = re.compile(
+    r"\b(?:current\s+state|oper(?:ational)?\s+state|session\s+state|their\s+state|"
+    r"peer\s+state|connection\s+state|up\s+or\s+down|established|idle|active)\b",
+    re.I,
+)
+
+_BGP_CONTEXT_RE = re.compile(
+    r"\b(?:bgp\s*(?:peer|peers|session|sessions)|bgppeer|defaultbgppeer)\b",
+    re.I,
+)
+
+
+def _assistant_text_blob(prior_messages: list[dict] | None) -> str:
+    parts: list[str] = []
+    for msg in prior_messages or []:
+        if (msg.get("role") or "").lower() == "assistant":
+            parts.append(str(msg.get("content") or ""))
+    return "\n".join(parts)
+
+
+def _user_text_blob(prior_messages: list[dict] | None) -> str:
+    parts: list[str] = []
+    for msg in prior_messages or []:
+        if (msg.get("role") or "").lower() == "user":
+            parts.append(str(msg.get("content") or ""))
+    return " ".join(parts)
+
+
+def _bgp_context_in_conversation(prior_messages: list[dict] | None) -> bool:
+    blob = f"{_assistant_text_blob(prior_messages)} {_user_text_blob(prior_messages)}".lower()
+    if _BGP_CONTEXT_RE.search(blob):
+        return True
+    return any(
+        token in blob
+        for token in (
+            "bgppeers",
+            "defaultbgppeers",
+            "bgp peer as",
+            "bgp sessions",
+            "list_eda_resources",
+            "resource_type=\"bgppeer\"",
+            "resource_type=\"defaultbgppeer\"",
+        )
+    )
+
+
+def _bgp_session_state_views() -> list[str]:
+    return ["bgp_peer_session_state", "default_bgp_peer_session_state"]
+
+
+def plan_oper_state_followup_from_context(
+    query: str,
+    prior_messages: list[dict] | None,
+) -> PrefetchPlan | None:
+    """Follow-up: after BGP peer/session list, fetch operational session state via EQL."""
+    from eda_mcp_client.web.eql_views import resolve_view
+
+    q = (query or "").strip()
+    if not q or not prior_messages:
+        return None
+    if not _STATE_FOLLOWUP_RE.search(q):
+        return None
+    if not _bgp_context_in_conversation(prior_messages):
+        cr = _cr_from_assistant_context(prior_messages)
+        if cr and cr.key == "interface":
+            view = resolve_view("interface_oper_state")
+            if view:
+                return PrefetchPlan(tool_calls=[{
+                    "id": "auto-view-interface_oper_state",
+                    "name": "query_eda_view",
+                    "arguments": {"view": view.key, "filters": parse_query_filters(q).to_dict()},
+                }])
+        return None
+    filters = parse_query_filters(q).to_dict()
+    return PrefetchPlan(tool_calls=[
+        {
+            "id": f"auto-view-{view_key}",
+            "name": "query_eda_view",
+            "arguments": {"view": view_key, "filters": filters},
+        }
+        for view_key in _bgp_session_state_views()
+    ])
+
+
+def _conversation_blob(prior_messages: list[dict] | None) -> str:
+    return " ".join((m.get("content") or "") for m in (prior_messages or []))
+
+
+def _allocation_context_in_conversation(prior_messages: list[dict] | None) -> bool:
+    from eda_mcp_client.web.eql_filters import allocation_context_in_text
+
+    return allocation_context_in_text(_conversation_blob(prior_messages))
+
+
+def plan_allocation_followup_from_context(
+    query: str,
+    prior_messages: list[dict] | None,
+) -> PrefetchPlan | None:
+    """Follow-up: narrow a prior allocations table to a pool (asn, evi, vni, ...)."""
+    from eda_mcp_client.web.eql_filters import allocation_pool_from_query
+
+    q = (query or "").strip()
+    if not q or not prior_messages:
+        return None
+    if not _allocation_context_in_conversation(prior_messages):
+        return None
+    pool = allocation_pool_from_query(q)
+    if not pool:
+        return None
+    return PrefetchPlan(tool_calls=[{
+        "id": f"auto-alloc-{pool}",
+        "name": "query_eda_view",
+        "arguments": {"view": "allocations", "filters": {"pool": pool}},
+    }])
 
 
 def plan_combine_from_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
@@ -432,6 +636,20 @@ def plan_combine_from_context(query: str, prior_messages: list[dict] | None) -> 
         fields = _fields_from_conversation(prior_messages)
     if len(fields) < 2:
         return None
+    svc = plan_services_combine_from_context(query, prior_messages)
+    if svc:
+        return svc
+    from eda_mcp_client.web.services_overview import SERVICES_OVERVIEW_VIEW
+
+    if len(fields) >= 2:
+        return PrefetchPlan(tool_calls=[{
+            "id": "auto-services-overview-combine",
+            "name": "query_eda_view",
+            "arguments": {"view": SERVICES_OVERVIEW_VIEW, "filters": {}},
+        }])
+    svc = plan_services_combine_from_context(query, prior_messages)
+    if svc:
+        return svc
     plans = compose_service_field_plans(q, fields, parse_query_filters(q))
     if not plans:
         return None
@@ -444,6 +662,183 @@ def plan_combine_from_context(query: str, prior_messages: list[dict] | None) -> 
         for p in plans
     ])
 
+
+
+def plan_service_detail(query: str, prior_messages: list[dict] | None = None) -> PrefetchPlan | None:
+    """EVPN route types, overlay/underlay, advertised prefixes for services."""
+    from eda_mcp_client.web.service_detail import plan_service_detail_tool_call
+
+    call = plan_service_detail_tool_call(query)
+    if not call:
+        return None
+    reason = call.pop("_reason", "")
+    plan = PrefetchPlan(tool_calls=[call])
+    if reason:
+        plan.suggestions = []
+    return plan
+
+
+def plan_eql_registry_query(query: str) -> PrefetchPlan | None:
+    """Resolve via EQL path registry when no dedicated view planner matched."""
+    from eda_mcp_client.web.eql_path_registry import registry_tool_plan
+
+    call = registry_tool_plan(query)
+    if not call:
+        return None
+    reason = call.pop("_reason", "")
+    plan = PrefetchPlan(tool_calls=[call])
+    if reason:
+        plan.suggestions = []  # noqa: reserved for future disambiguation
+    return plan
+
+
+
+
+def plan_interconnects_overview(query: str, prior_messages: list[dict] | None = None) -> PrefetchPlan | None:
+    from eda_mcp_client.web.interconnects_overview import (
+        INTERCONNECTS_OVERVIEW_VIEW,
+        is_interconnects_overview_query,
+        parse_interconnects_overview_filters,
+    )
+
+    q = query or ""
+    if not is_interconnects_overview_query(q):
+        return None
+    filters = parse_interconnects_overview_filters(q)
+    return PrefetchPlan(tool_calls=[{
+        "id": "auto-interconnects-overview",
+        "name": "query_eda_view",
+        "arguments": {"view": INTERCONNECTS_OVERVIEW_VIEW, "filters": filters.to_dict()},
+        "_reason": "Interconnects overview (RouterInterconnect / BridgeDomainInterconnect)",
+    }])
+
+
+def plan_fabrics_overview(query: str, prior_messages: list[dict] | None = None) -> PrefetchPlan | None:
+    from eda_mcp_client.web.fabric_detail import (
+        is_fabrics_overview_query,
+        parse_fabrics_overview_filters,
+        plan_fabric_followup_from_context,
+    )
+    from eda_mcp_client.web.fabrics_overview import FABRICS_OVERVIEW_VIEW
+
+    q = query or ""
+    if is_fabrics_overview_query(q):
+        filters = parse_fabrics_overview_filters(q)
+        return PrefetchPlan(tool_calls=[{
+            "id": "auto-fabrics-overview",
+            "name": "query_eda_view",
+            "arguments": {"view": FABRICS_OVERVIEW_VIEW, "filters": filters.to_dict()},
+        }])
+    ctx = plan_fabric_followup_from_context(q, prior_messages)
+    if ctx:
+        return ctx
+    return None
+
+
+def plan_services_overview(query: str, prior_messages: list[dict] | None = None) -> PrefetchPlan | None:
+    """Route show services / filtered follow-ups to the unified overview table."""
+    from eda_mcp_client.web.services_overview import (
+        SERVICES_OVERVIEW_VIEW,
+        is_services_overview_query,
+        parse_services_overview_filters,
+        services_context_in_conversation,
+    )
+
+    q = query or ""
+    if is_services_overview_query(q):
+        filters = parse_services_overview_filters(q)
+        return PrefetchPlan(tool_calls=[{
+            "id": "auto-services-overview",
+            "name": "query_eda_view",
+            "arguments": {"view": SERVICES_OVERVIEW_VIEW, "filters": filters.to_dict()},
+        }])
+
+    if not prior_messages or not services_context_in_conversation(prior_messages):
+        return None
+
+    filters = parse_services_overview_filters(q)
+    if not filters.to_dict():
+        return None
+    return PrefetchPlan(tool_calls=[{
+        "id": "auto-services-overview-filter",
+        "name": "query_eda_view",
+        "arguments": {"view": SERVICES_OVERVIEW_VIEW, "filters": filters.to_dict()},
+    }])
+
+
+def plan_services_combine_from_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
+    """After EVI/VNI split tables, offer one consolidated services overview instead."""
+    from eda_mcp_client.web.services_overview import SERVICES_OVERVIEW_VIEW, services_context_in_conversation
+    from eda_mcp_client.web.eql_compose import fields_from_conversation
+
+    q = query or ""
+    if not _COMBINE_HINTS.search(q):
+        return None
+    if services_context_in_conversation(prior_messages):
+        return None
+    fields = fields_from_conversation(prior_messages)
+    if len(fields) < 2:
+        return None
+    blob = _conversation_blob(prior_messages).lower()
+    if not any(t in blob for t in ("vnet", "virtual network", "virtualnetwork", "service")):
+        return None
+    return PrefetchPlan(tool_calls=[{
+        "id": "auto-services-overview-combine",
+        "name": "query_eda_view",
+        "arguments": {"view": SERVICES_OVERVIEW_VIEW, "filters": {}},
+    }])
+
+
+
+
+def plan_service_operational_followup(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
+    from eda_mcp_client.web.service_operational import plan_service_operational_followup as _plan
+    return _plan(query, prior_messages)
+
+
+def plan_service_field_followup(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
+    """Follow-up: evi/vni/one-table after services or router/vnet context."""
+    from eda_mcp_client.web.services_overview import (
+        SERVICES_OVERVIEW_VIEW,
+        is_services_overview_query,
+        parse_services_overview_filters,
+        services_context_in_conversation,
+    )
+    from eda_mcp_client.web.eql_compose import parse_requested_fields
+
+    q = (query or "").strip()
+    if not q:
+        return None
+    if is_services_overview_query(q):
+        return None
+    fields = parse_requested_fields(q)
+    has_fields = bool(fields) or _is_field_query(q)
+    if not has_fields:
+        return None
+    if not services_context_in_conversation(prior_messages):
+        blob = _conversation_blob(prior_messages).lower()
+        if not any(t in blob for t in ("router", "vnet", "virtual network", "service", "bridge domain")):
+            return None
+    filters = parse_services_overview_filters(q)
+    if len(fields) >= 2 or _COMBINE_HINTS.search(q):
+        return PrefetchPlan(tool_calls=[{
+            "id": "auto-services-overview-fields",
+            "name": "query_eda_view",
+            "arguments": {"view": SERVICES_OVERVIEW_VIEW, "filters": filters.to_dict()},
+        }])
+    if fields == ["evi"] or fields == ["vni"]:
+        return PrefetchPlan(tool_calls=[{
+            "id": "auto-services-overview-fields",
+            "name": "query_eda_view",
+            "arguments": {"view": SERVICES_OVERVIEW_VIEW, "filters": filters.to_dict()},
+        }])
+    return None
+
+
+
+def plan_cr_detail_from_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
+    from eda_mcp_client.web.cr_detail import plan_cr_detail_from_context as _plan
+    return _plan(query, prior_messages)
 
 
 def plan_detail_with_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
@@ -463,6 +858,8 @@ def plan_detail_with_context(query: str, prior_messages: list[dict] | None) -> P
     if parse_transaction_undo_command(qstrip):
         return None
     if is_workflow_undo_query(qstrip) and find_applied_workflow_from_messages(prior_messages or []):
+        return None
+    if _is_field_query(query):
         return None
     plan = plan_detail_query(query)
     if plan:
@@ -586,7 +983,8 @@ def should_route_general_chat(
 _EDA_KEYWORD_RE = re.compile(
     r"\b(?:eda|fabric|fabrics|vnet|vnets|virtualnetwork|virtual\s+network|toponode|topolink|"
     r"workflow|namespace|eql|bridgedomain|router|interface|interfaces|isl|alarm|deviation|"
-    r"deploy-fabric|create-fabric|mcp\s+prompt|workflowdefinition|transaction|txn)\b",
+    r"mac|mactable|fdb|address-table|routing|routes?|bridge-table|network-instance|"
+    r"deploy-fabric|create-fabric|mcp\s+prompt|workflowdefinition|transaction|txn|bgp|evpn|sros|timos|dc-gw|ip-prefix|ip\\s+prefix)\\b",
     re.I,
 )
 
@@ -601,6 +999,26 @@ _WEB_SEARCH_OFFER_RE = re.compile(
     r"(web\s*search|search the web|look\s+it\s+up|search for|latest updates|sports news)",
     re.I,
 )
+
+
+_IMMEDIATE_WEB_SEARCH_RE = re.compile(
+    r"\b(?:today|tonight|yesterday|this week|this month|right now|latest|current|recent|"
+    r"news|headlines|breaking|score|scores|weather|forecast|temperature|"
+    r"who won|who is winning|who's winning|live score|results|standings|"
+    r"quarter.?finals?|semi.?finals?|world.?cup|election|stock price|share price|"
+    r"release date|what happened)\b",
+    re.I,
+)
+
+
+def plan_immediate_web_search(query: str) -> str | None:
+    """Heuristic: queries that almost always need live web data (skip an LLM planning round)."""
+    q = (query or "").strip()
+    if len(q) < 6:
+        return None
+    if _IMMEDIATE_WEB_SEARCH_RE.search(q):
+        return q
+    return None
 
 
 def _last_assistant_message(prior_messages: list[dict] | None) -> str:
@@ -685,9 +1103,24 @@ def is_eda_query(query: str, prior_messages: list[dict] | None = None) -> bool:
     ):
         return True
 
+    from eda_mcp_client.web.service_detail import (
+        is_service_routes_query,
+        plan_service_detail_tool_call,
+    )
+
     if plan_list_query(qn) or plan_detail_query(qn):
         return True
-    if plan_detail_with_context(qn, prior_messages) or plan_combine_from_context(qn, prior_messages):
+    if is_service_routes_query(qn) or plan_service_detail_tool_call(qn):
+        return True
+    if (
+        plan_services_overview(qn, prior_messages)
+        or plan_fabrics_overview(qn, prior_messages)
+        or plan_interconnects_overview(qn, prior_messages)
+        or plan_allocation_followup_from_context(qn, prior_messages)
+        or plan_oper_state_followup_from_context(qn, prior_messages)
+        or plan_detail_with_context(qn, prior_messages)
+        or plan_combine_from_context(qn, prior_messages)
+    ):
         return True
 
     ql = qn.lower()
@@ -708,6 +1141,37 @@ def needs_workflow_write_tools(query: str, prior_messages: list[dict] | None = N
     return is_intentional_workflow_query(query, prior_messages)
 
 
+
+
+def _prefetch_plan_to_calls(plan: PrefetchPlan, query: str) -> list[dict[str, Any]]:
+    """Convert a planner result to chat prefetch tool calls (including suggestion chips)."""
+    if plan.tool_calls:
+        calls = [dict(c) for c in plan.tool_calls]
+        for tc in calls:
+            if plan.reason and not tc.get("_reason"):
+                tc["_reason"] = plan.reason
+        return calls
+    if plan.suggestions:
+        return [{
+            "id": "suggestions",
+            "name": "_suggestions",
+            "arguments": {
+                "suggestions": [
+                    {
+                        "resource_type": s.resource_type,
+                        "label": s.label,
+                        "hint": s.hint,
+                        "command": s.command,
+                    }
+                    for s in plan.suggestions
+                ],
+                "query": query,
+                "preamble": plan.reason or "Your query needs a more specific choice:",
+            },
+        }]
+    return []
+
+
 def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> list[dict]:
     """Run context-aware planners; always return a list of tool call dicts."""
     from eda_mcp_client.web.prompt_tools import normalize_run_query, plan_prompt_prefetch
@@ -719,19 +1183,29 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
     prompt_calls = plan_prompt_prefetch(query)
     if prompt_calls:
         return prompt_calls
-    from eda_mcp_client.web.knowledge_router import auto_knowledge_tool_calls
-    knowledge_calls = auto_knowledge_tool_calls(query)
-    if knowledge_calls:
-        return knowledge_calls
     for planner in (
+        lambda: plan_service_detail(query, prior_messages),
+        lambda: plan_service_operational_followup(query, prior_messages),
+        lambda: plan_interconnects_overview(query, prior_messages),
+        lambda: plan_services_overview(query, prior_messages),
+        lambda: plan_service_field_followup(query, prior_messages),
+        lambda: plan_allocation_followup_from_context(query, prior_messages),
+        lambda: plan_oper_state_followup_from_context(query, prior_messages),
         lambda: plan_combine_from_context(query, prior_messages),
+        lambda: plan_cr_detail_from_context(query, prior_messages),
         lambda: plan_detail_with_context(query, prior_messages),
     ):
         plan = planner()
-        if plan and plan.tool_calls:
-            return plan.tool_calls
+        if plan:
+            calls = _prefetch_plan_to_calls(plan, query)
+            if calls:
+                return calls
     from eda_mcp_client.web.tool_router import auto_tool_calls_for_query
-    return auto_tool_calls_for_query(query)
+    tool_calls = auto_tool_calls_for_query(query)
+    if tool_calls:
+        return tool_calls
+    from eda_mcp_client.web.knowledge_router import auto_knowledge_tool_calls
+    return auto_knowledge_tool_calls(query)
 
 
 
@@ -819,10 +1293,25 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
     """
     if not query or not _is_list_query(query):
         return None
+    q = query.lower()
+
+    svc_plan = plan_services_overview(query)
+    if svc_plan:
+        return svc_plan
+
+    fab_plan = plan_fabrics_overview(query)
+    if fab_plan:
+        return fab_plan
+
     # "details of vnet-1" is a detail query, not a list-all
     if _DETAIL_HINTS.search(query) and _extract_detail_name(query):
-        return None
-    q = query.lower()
+        from eda_mcp_client.web.services_overview import is_services_overview_query
+        if not is_services_overview_query(query):
+            return None
+
+    reg_plan = plan_eql_registry_query(query)
+    if reg_plan:
+        return reg_plan
 
     eql_plans = match_eql_plans_from_query(query)
     if eql_plans:
@@ -833,6 +1322,18 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
                 "arguments": {"view": p.view.key, "filters": p.filters.to_dict()},
             }
             for p in eql_plans
+        ])
+
+    if "bgp" in q and re.search(r"\b(?:session|sessions)\b", q) and not re.search(
+        r"\b(?:config|configuration|cr|resource)\b", q
+    ):
+        return PrefetchPlan(tool_calls=[
+            {
+                "id": f"auto-view-{view_key}",
+                "name": "query_eda_view",
+                "arguments": {"view": view_key, "filters": parse_query_filters(query).to_dict()},
+            }
+            for view_key in _bgp_session_state_views()
         ])
 
     qualified = _match_qualified_interface(q)

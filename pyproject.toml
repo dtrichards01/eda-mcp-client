@@ -18,6 +18,7 @@ dependencies = [
 eda-mcp = "eda_mcp_client.cli:main"
 eda-mcp-web = "eda_mcp_client.web.app:main"
 eda-mcp-client = "eda_mcp_client.launcher:main"
+eda-alarm-monitor = "eda_mcp_client.alarm_monitor.cli:main"
 
 [build-system]
 requires = ["hatchling"]

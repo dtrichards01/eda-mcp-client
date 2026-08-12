@@ -1,6 +1,8 @@
 # Architecture
 
 This document describes the system design of **eda-mcp-client** — a Python MCP client and web UI for Nokia Event-Driven Automation (EDA).
+For a narrative overview of current behavior (tools, LLM, tuning), see [TECH_NOTE.md](./TECH_NOTE.md).
+
 
 ## Overview
 
@@ -256,7 +258,7 @@ flowchart TD
 | `CHAT_AGENT_MODE` | Behavior |
 |-------------------|----------|
 | `prefetch` (default) | Deterministic routing for lists, EQL, docs, workflows — fast, works with small Ollama models |
-| `full` | LLM selects all tools; use with capable models (`qwen2.5`, `llama3.1`, GPT-4) |
+| `full` | LLM selects all tools; use with capable models (`qwen3`, `qwen2.5`, GPT-4) |
 
 ### Local tools vs MCP tools
 
@@ -329,7 +331,7 @@ See `.env.example` for all variables. Key settings:
 | `CHAT_PROVIDER` | `ollama` | `ollama` or `openai` |
 | `CHAT_API_BASE` | `http://127.0.0.1:11434/v1` | LLM API base URL |
 | `CHAT_API_KEY` | `ollama` | API key (required for OpenAI) |
-| `CHAT_MODEL` | `llama3.2` | Model name |
+| `CHAT_MODEL` | `qwen3:8b` | Model name |
 | `CHAT_ENABLE_WEB` | `true` | Allow web search tools |
 | `CHAT_VERIFY_SSL` | `true` | TLS for LLM API |
 | `CHAT_MAX_TOOL_ROUNDS` | `12` | Max tool-call iterations |

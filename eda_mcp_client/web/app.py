@@ -7,6 +7,7 @@ import json
 import hashlib
 import time
 import os
+import re
 
 import httpx
 from typing import Any
@@ -19,13 +20,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from eda_mcp_client.auth import load_auth_config
 from eda_mcp_client.transactions import get_transaction_detail, list_transactions
-from eda_mcp_client.web.chat import ChatConfig, format_error, run_chat
+from eda_mcp_client.web.chat import ChatConfig, format_error, run_chat, try_chat_meta_reply
 from eda_mcp_client.web.workflow_executor import undo_transaction_by_id
 from eda_mcp_client.web.session import with_client
 from eda_mcp_client.web import auth_session
 from eda_mcp_client.web.request_context import bind_request, reset_request
 
-load_dotenv()
+load_dotenv(override=True)  # project .env wins over stale shell exports
 
 app = FastAPI(title="EDA MCP Client", version="0.1.0")
 
@@ -73,7 +74,9 @@ async def index() -> FileResponse:
 
 
 @app.get("/api/status")
-async def status(request: Request) -> dict[str, Any]:
+async def status(request: Request, response: Response) -> dict[str, Any]:
+    from eda_mcp_client.web.auth_errors import is_session_expired, session_expired_detail
+
     config = load_auth_config()
     auth = auth_session.auth_config_payload(request)
     if auth.get("auth_enabled") and not auth.get("logged_in"):
@@ -93,15 +96,448 @@ async def status(request: Request) -> dict[str, Any]:
             "auto_refresh": bool(config.client_id and config.username),
             "auth": auth,
         }
-    except Exception as exc:  # noqa: BLE001
+    except HTTPException as exc:
+        if exc.status_code == 401 and exc.detail == "Login required":
+            return {
+                "connected": False,
+                "host": config.host,
+                "error": "Login required",
+                "auth": auth_session.auth_config_payload(request),
+            }
+        expired = is_session_expired(exc)
+        if expired:
+            auth_session.clear_session_cookie(response, request)
+        auth = auth_session.auth_config_payload(request)
         return {
             "connected": False,
             "host": config.host,
-            "error": str(exc),
+            "error": session_expired_detail(exc) if expired else str(exc.detail),
+            "session_expired": expired,
+            "auth": auth,
+        }
+    except Exception as exc:  # noqa: BLE001
+        expired = is_session_expired(exc)
+        if expired:
+            auth_session.clear_session_cookie(response, request)
+        auth = auth_session.auth_config_payload(request)
+        return {
+            "connected": False,
+            "host": config.host,
+            "error": session_expired_detail(exc) if expired else str(exc),
+            "session_expired": expired,
             "auth": auth,
         }
 
 
+
+
+@app.get("/api/nokia-docs/search")
+async def api_nokia_docs_search(q: str = "", platform: str | None = None, limit: int = 8):
+    from eda_mcp_client.web.nokia_docs import load_index, search_nokia_docs
+    return {"version": load_index().get("version"), "query": q, "results": search_nokia_docs(q, limit=limit, platform=platform or None)}
+
+@app.get("/api/nokia-docs/catalog")
+async def api_nokia_docs_catalog():
+    from eda_mcp_client.web.nokia_docs import load_index
+    idx = load_index()
+    return {"version": idx.get("version"), "focus": idx.get("focus"), "sources": idx.get("sources"), "count": len(idx.get("chapters") or []), "books": sorted({c.get("book") for c in idx.get("chapters") or [] if c.get("book")})}
+
+
+class EqlAliasBody(BaseModel):
+    id: str | None = None
+    alias: str
+    title: str | None = None
+    description: str | None = None
+    platform: str = "any"
+    eql: str
+    category: str | None = "general"
+    enabled: bool = True
+
+
+class EqlAliasUpdateBody(BaseModel):
+    alias: str | None = None
+    title: str | None = None
+    description: str | None = None
+    platform: str | None = None
+    eql: str | None = None
+    category: str | None = None
+    enabled: bool | None = None
+
+
+@app.get("/api/eql/aliases")
+async def eql_aliases_list(
+    platform: str | None = None,
+    enabled_only: bool = False,
+) -> dict[str, Any]:
+    """List curated EQL aliases (durable JSON store with CRUD)."""
+    from eda_mcp_client.web.eql_aliases import list_aliases, store_info
+
+    items = list_aliases(platform=platform, enabled_only=enabled_only)
+    return {"aliases": items, "store": store_info(), "platforms": ["normal", "srl", "sros", "any"]}
+
+
+@app.post("/api/eql/aliases")
+async def eql_aliases_create(body: EqlAliasBody) -> dict[str, Any]:
+    from eda_mcp_client.web.eql_aliases import create_alias
+
+    try:
+        entry = create_alias(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"alias": entry}
+
+
+@app.put("/api/eql/aliases/{alias_id}")
+async def eql_aliases_update(alias_id: str, body: EqlAliasUpdateBody) -> dict[str, Any]:
+    from eda_mcp_client.web.eql_aliases import update_alias
+
+    try:
+        entry = update_alias(alias_id, body.model_dump(exclude_unset=True))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"alias not found: {alias_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"alias": entry}
+
+
+@app.delete("/api/eql/aliases/{alias_id}")
+async def eql_aliases_delete(alias_id: str) -> dict[str, Any]:
+    """Soft-delete alias into trash (restorable)."""
+    from eda_mcp_client.web.eql_aliases import delete_alias
+
+    try:
+        archived = delete_alias(alias_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"alias not found: {alias_id}") from exc
+    return {"ok": True, "id": alias_id, "trashed": archived}
+
+
+@app.get("/api/eql/aliases/trash")
+async def eql_aliases_trash_list() -> dict[str, Any]:
+    from eda_mcp_client.web.eql_aliases import list_trash
+
+    items = list_trash()
+    return {"aliases": items, "count": len(items)}
+
+
+@app.post("/api/eql/aliases/trash/{alias_id}/restore")
+async def eql_aliases_trash_restore(alias_id: str) -> dict[str, Any]:
+    from eda_mcp_client.web.eql_aliases import restore_from_trash
+
+    try:
+        entry = restore_from_trash(alias_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"trash entry not found: {alias_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"alias": entry}
+
+
+@app.delete("/api/eql/aliases/trash/{alias_id}")
+async def eql_aliases_trash_purge(alias_id: str) -> dict[str, Any]:
+    from eda_mcp_client.web.eql_aliases import purge_trash
+
+    removed = purge_trash(alias_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"trash entry not found: {alias_id}")
+    return {"ok": True, "id": alias_id, "removed": removed}
+
+
+@app.post("/api/eql/aliases/reset")
+async def eql_aliases_reset() -> dict[str, Any]:
+    """Reset alias store to shipped seed (destructive)."""
+    from eda_mcp_client.web.eql_aliases import reset_to_seed
+
+    items = reset_to_seed()
+    return {"aliases": items, "count": len(items)}
+
+
+@app.get("/api/eql/nodes")
+async def eql_managed_nodes(namespace: str | None = None) -> dict[str, Any]:
+    """TopoNode inventory for compare multi-select (not hard-coded presets)."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.eql_namespace import scope_eql_to_namespace
+
+    ns = (namespace or "").strip() or None
+    eql = (
+        ".namespace.resources.cr.core_eda_nokia_com.v1.toponode "
+        "fields [name, .namespace.name, spec.operatingSystem, status.node-state]"
+    )
+    eql = scope_eql_to_namespace(eql, ns)
+    try:
+        result = await with_client(lambda c: execute_tool(c, "run_eda_eql", {"eql": eql}))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"failed to list TopoNodes: {exc}") from exc
+
+    rows: list[Any] = []
+    if isinstance(result, dict):
+        sc = result.get("structuredContent") or {}
+        if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+            rows = sc["data"]
+        elif isinstance(result.get("data"), list):
+            rows = result["data"]
+        elif isinstance(result.get("rows"), list):
+            rows = result["rows"]
+        elif isinstance(result.get("result"), list):
+            rows = result["result"]
+        nested = result.get("result")
+        if not rows and isinstance(nested, dict):
+            nsc = nested.get("structuredContent") or {}
+            if isinstance(nsc, dict) and isinstance(nsc.get("data"), list):
+                rows = nsc["data"]
+    elif isinstance(result, list):
+        rows = result
+
+    nodes = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name") or row.get(".namespace.resources.cr.core_eda_nokia_com.v1.toponode.name")
+        if not name or name in seen:
+            continue
+        seen.add(str(name))
+        nodes.append(
+            {
+                "name": str(name),
+                "namespace": row.get(".namespace.name") or row.get("namespace") or ns,
+                "os": row.get("spec.operatingSystem") or row.get("operatingSystem") or "",
+                "state": row.get("status.node-state") or row.get("node-state") or "",
+            }
+        )
+    nodes.sort(key=lambda n: n["name"])
+    return {"nodes": nodes, "count": len(nodes), "namespace": ns}
+
+
+
+class IpPrefixCatalogBody(BaseModel):
+    id: str | None = None
+    title: str
+    description: str | None = None
+    platform: str | None = "normal"
+    group: str | None = "general"
+    eql: str
+    view_key: str | None = None
+    enabled: bool | None = True
+
+
+class IpPrefixCatalogUpdateBody(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    platform: str | None = None
+    group: str | None = None
+    eql: str | None = None
+    view_key: str | None = None
+    enabled: bool | None = None
+
+
+@app.get("/api/ip-prefix-catalog")
+async def ip_prefix_catalog_list(
+    platform: str | None = None,
+    enabled_only: bool = False,
+) -> dict[str, Any]:
+    """List curated IP-prefix EQL catalog (durable JSON store with CRUD)."""
+    from eda_mcp_client.web.ip_prefix_catalog import list_entries, store_info
+
+    items = list_entries(platform=platform, enabled_only=enabled_only)
+    return {"entries": items, "store": store_info(), "platforms": ["normal", "srl", "sros"]}
+
+
+@app.post("/api/ip-prefix-catalog")
+async def ip_prefix_catalog_create(body: IpPrefixCatalogBody) -> dict[str, Any]:
+    from eda_mcp_client.web.ip_prefix_catalog import create_entry
+
+    try:
+        entry = create_entry(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"entry": entry}
+
+
+@app.put("/api/ip-prefix-catalog/{entry_id}")
+async def ip_prefix_catalog_update(entry_id: str, body: IpPrefixCatalogUpdateBody) -> dict[str, Any]:
+    from eda_mcp_client.web.ip_prefix_catalog import update_entry
+
+    try:
+        entry = update_entry(entry_id, body.model_dump(exclude_unset=True))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"entry not found: {entry_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"entry": entry}
+
+
+@app.delete("/api/ip-prefix-catalog/{entry_id}")
+async def ip_prefix_catalog_delete(entry_id: str) -> dict[str, Any]:
+    from eda_mcp_client.web.ip_prefix_catalog import delete_entry
+
+    try:
+        delete_entry(entry_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"entry not found: {entry_id}") from exc
+    return {"ok": True, "id": entry_id}
+
+
+@app.post("/api/ip-prefix-catalog/reset")
+async def ip_prefix_catalog_reset() -> dict[str, Any]:
+    from eda_mcp_client.web.ip_prefix_catalog import reset_to_seed
+
+    items = reset_to_seed()
+    return {"entries": items, "count": len(items)}
+
+
+
+@app.get("/api/eql-paths")
+async def eql_paths_api() -> dict[str, Any]:
+    """EQL surface map: cluster, namespace CRs, node state, alarms, allocations."""
+    from eda_mcp_client.web.eql_path_registry import registry_catalog
+
+    return registry_catalog()
+
+
+@app.get("/api/eql/suggest")
+async def eql_suggest_api(q: str = "", limit: int = 30, cursor: int | None = None) -> dict[str, Any]:
+    """Autocomplete and NL suggestions for the EQL tab.
+
+    Prefer native EDA autocomplete, fallback to local registry suggestions.
+    """
+    from eda_mcp_client.web.eql_path_registry import eql_suggest, _path_has_child_segments
+    from eda_mcp_client.web.request_context import get_request
+
+    async def _native() -> dict[str, Any] | None:
+        if os.getenv("EDA_NATIVE_AUTOCOMPLETE", "true").lower() not in {"1", "true", "yes"}:
+            return None
+        prefix = (q or "")
+        if cursor is not None and cursor >= 0:
+            prefix = prefix[: min(cursor, len(prefix))]
+        prefix = prefix.rstrip("\n")
+        if not prefix.strip():
+            return None
+
+        request = get_request()
+        if request is None and auth_session.web_auth_enabled():
+            return None
+        provider = await auth_session.resolve_token_provider(request)
+        token = await provider.get_access_token()
+        cfg = load_auth_config()
+        url = f"{cfg.host.rstrip('/')}/core/query/v1/eql/autocomplete"
+
+        try:
+            async with httpx.AsyncClient(verify=cfg.verify_ssl, timeout=8.0) as client:
+                resp = await client.get(
+                    url,
+                    params={"query": prefix},
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                )
+                if resp.status_code != 200:
+                    return None
+                body = resp.json()
+        except Exception:
+            return None
+
+        raw_items = body.get("completions") or []
+        if not raw_items:
+            return None
+
+        def build_eql(prefix_text: str, completion: str, native_token: str) -> str:
+            delimiters = (" ", chr(10), chr(9), "(", ")", ",")
+            i = len(prefix_text)
+            while i > 0 and prefix_text[i - 1] not in delimiters:
+                i -= 1
+            head = prefix_text[:i]
+            token_text = prefix_text[i:]
+            comp = completion or ""
+            # Native endpoint returns full dotted token path.
+            if token_text.startswith(".") and native_token.startswith("."):
+                return head + native_token
+            if not token_text:
+                return head + comp
+            return head + comp
+
+
+        suggestions: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        max_items = min(max(limit, 1), 80)
+        for item in raw_items:
+            completion = str(item.get("completion") or "").strip("\n")
+            token_text = str(item.get("token") or completion)
+            if not completion:
+                continue
+            eql_full = build_eql(prefix, completion, token_text)
+            eql_full = re.sub(r"\s+", " ", eql_full).rstrip()
+            if not eql_full or eql_full in seen:
+                continue
+            seen.add(eql_full)
+            low = completion.strip().lower()
+            ctype = "segment"
+            if low in {"where", "where ", "fields", "fields ", "order", "order ", "limit", "delta", "sample"}:
+                ctype = "action"
+            elif not (completion.startswith(".") or token_text.startswith(".")):
+                ctype = "filter"
+            suggestions.append(
+                {
+                    "key": f"native:{token_text}:{len(suggestions)}",
+                    "label": token_text,
+                    "description": "EDA native autocomplete",
+                    "surface": "native",
+                    "kind": "path",
+                    "eql": eql_full,
+                    "path": token_text,
+                    "tool": "run_eda_eql",
+                    "arguments": {"eql": eql_full},
+                    "completion_type": ctype,
+                    "cursor_after": len(eql_full),
+                }
+            )
+            if len(suggestions) >= max_items:
+                break
+
+        if not suggestions:
+            return None
+        mode = "filter" if all(s.get("completion_type") in {"filter", "action"} for s in suggestions[:5]) else "path"
+        return {"mode": mode, "suggestions": suggestions, "source": "native"}
+
+    native = await _native()
+    if native:
+        native["source"] = "native"
+        return native
+
+    q_local = q
+    if q_local and q_local.endswith("."):
+        base = q_local.rstrip(".")
+        if base.startswith(".") and not _path_has_child_segments(base):
+            q_local = base
+    local = eql_suggest(q_local, limit=min(limit, 50), cursor=cursor)
+    local["source"] = "local"
+    return local
+
+
+
+class EqlRunRequest(BaseModel):
+    eql: str | None = None
+    tool: str | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/eql/run")
+async def eql_run_api(body: EqlRunRequest) -> dict[str, Any]:
+    """Execute EQL or a local view tool from the EQL tab / chat chips."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.eql_path_registry import _normalize_eql_path
+
+    tool = (body.tool or "eql").strip()
+    args = dict(body.arguments or {})
+    if tool in ("eql", "run_eda_eql"):
+        eql = _normalize_eql_path((body.eql or args.get("eql") or "").strip())
+        if not eql:
+            raise HTTPException(status_code=400, detail="eql is required")
+        args = {"eql": eql}
+        tool = "run_eda_eql"
+    try:
+        result = await with_client(lambda c: execute_tool(c, tool, args))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return result
 
 
 @app.get("/api/cr-catalog")
@@ -138,11 +574,12 @@ async def list_tools() -> list[dict[str, Any]]:
 
 @app.post("/api/tools/call")
 async def call_tool(body: CallToolRequest) -> dict[str, Any]:
+    from eda_mcp_client.web.chat import execute_tool
+
     try:
-        result = await with_client(lambda c: c.call_tool(body.name, body.arguments))
+        return await with_client(lambda c: execute_tool(c, body.name, body.arguments))
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return _tool_result_payload(result)
+        raise HTTPException(status_code=502, detail=format_error(exc)) from exc
 
 def _tool_result_payload(result) -> dict[str, Any]:
     from eda_mcp_client.web.tool_results import tool_result_payload
@@ -646,8 +1083,14 @@ async def get_prompt(body: GetPromptRequest) -> dict[str, Any]:
 
 
 def main() -> None:
-  import uvicorn
-  uvicorn.run("eda_mcp_client.web.app:app", host="0.0.0.0", port=8080, reload=False)
+    from eda_mcp_client.launcher import load_env, run_web
+
+    load_env()
+    import os
+
+    host = os.getenv("EDA_MCP_WEB_HOST", "0.0.0.0")
+    port = int(os.getenv("EDA_MCP_WEB_PORT", "8080"))
+    run_web(host, port)
 
 
 if __name__ == "__main__":
@@ -668,8 +1111,23 @@ async def auth_config(request: Request) -> dict[str, Any]:
     return auth_session.auth_config_payload(request)
 
 
+@app.get("/api/auth/whoami")
+async def auth_whoami(request: Request) -> dict[str, Any]:
+    auth = auth_session.auth_config_payload(request)
+    session = auth_session.get_request_user(request)
+    return {
+        "auth_enabled": auth.get("auth_enabled", False),
+        "logged_in": session is not None,
+        "login_mode": auth.get("login_mode"),
+        "user": auth_session.session_public_view(session),
+        "host": auth.get("host"),
+    }
+
+
 @app.get("/api/auth/login")
 async def auth_login() -> RedirectResponse:
+    if auth_session.web_login_mode() != "oauth":
+        return RedirectResponse("/", status_code=302)
     config = load_auth_config()
     return RedirectResponse(auth_session.build_authorize_url(config), status_code=302)
 
@@ -680,13 +1138,27 @@ async def auth_callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
+    error_description: str | None = None,
 ) -> RedirectResponse:
     if error:
-        raise HTTPException(status_code=400, detail=f"Keycloak login failed: {error}")
+        msg = error.replace("_", " ").replace(" ", "+")
+        if error_description:
+            desc = error_description.replace("_", " ").replace(" ", "+")
+            return RedirectResponse(f"/?login_error=Keycloak+login+failed:+{msg}:+{desc}", status_code=302)
+        return RedirectResponse(f"/?login_error=Keycloak+login+failed:+{msg}", status_code=302)
     if not code or not state:
-        raise HTTPException(status_code=400, detail="Missing code or state")
+        return RedirectResponse("/?login_error=Missing+code+or+state", status_code=302)
+    if auth_session.web_login_mode() != "oauth":
+        return RedirectResponse("/", status_code=302)
     config = load_auth_config()
-    session = await auth_session.exchange_code(config, code, state)
+    try:
+        session = await auth_session.exchange_code(config, code, state)
+    except HTTPException as exc:
+        detail = str(exc.detail or "login failed").replace(" ", "+")
+        return RedirectResponse(f"/?login_error={detail}", status_code=302)
+    except Exception:
+        # Avoid 500 loops on callback errors; return to app with hint.
+        return RedirectResponse("/?login_error=OAuth+callback+failed", status_code=302)
     response = RedirectResponse("/", status_code=302)
     auth_session.attach_session_cookie(response, session)
     return response
@@ -775,6 +1247,62 @@ async def chat_status() -> dict[str, Any]:
     }
 
 
+
+
+@app.post("/api/chat/cancel")
+async def chat_cancel() -> dict[str, Any]:
+    """Best-effort cancel of in-flight chat tasks (client disconnect / Cancel button)."""
+    cancelled = 0
+    async with _chat_inflight_lock:
+        for fp, task in list(_chat_inflight.items()):
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+        _chat_inflight.clear()
+    return {"cancelled": cancelled}
+
+
+
+
+@app.get("/api/alarm-monitor/status")
+async def alarm_monitor_status():
+  """Monitor store summary and recent workflow triggers."""
+  from eda_mcp_client.alarm_monitor.config import load_monitor_config
+  from eda_mcp_client.alarm_monitor.state import TriggerStore
+
+  config = load_monitor_config()
+  store = TriggerStore(config.state_path())
+  return {
+      "config": {
+          "enabled": config.enabled,
+          "poll_interval_seconds": config.poll_interval_seconds,
+          "cooldown_seconds": config.cooldown_seconds,
+          "dry_run": config.dry_run,
+          "rules_count": len(config.rules),
+      },
+      "store": store.status_summary(),
+      "recent_triggers": store.recent_triggers(25),
+  }
+
+
+@app.post("/api/alarm-monitor/poll-once")
+async def alarm_monitor_poll_once():
+  """Run a single alarm poll cycle (requires EDA auth)."""
+  from eda_mcp_client.alarm_monitor.config import load_monitor_config
+  from eda_mcp_client.alarm_monitor.monitor import AlarmMonitor
+  from eda_mcp_client.web.chat import execute_tool
+
+  config = load_monitor_config()
+
+  async def _run(client):
+      async def _exec(c, tool_name: str, tool_args: dict):
+          return await execute_tool(c, tool_name, tool_args)
+
+      monitor = AlarmMonitor(_exec, client, config=config)
+      return await monitor.poll_once()
+
+  return await with_client(_run)
+
 @app.post("/api/chat")
 async def chat(body: ChatRequest) -> dict[str, Any]:
     config = ChatConfig.load()
@@ -786,26 +1314,29 @@ async def chat(body: ChatRequest) -> dict[str, Any]:
     if not body.messages:
         raise HTTPException(status_code=400, detail="messages required")
     user_messages = [{"role": m.role, "content": m.content} for m in body.messages if m.content.strip()]
+    last_user = ""
+    for m in reversed(user_messages):
+        if m.get("role") == "user" and m.get("content"):
+            last_user = m["content"]
+            break
+    prior_messages = user_messages[:-1] if len(user_messages) > 1 else []
+
+    meta = try_chat_meta_reply(config, last_user)
+    if meta is not None:
+        meta.setdefault("messages", user_messages)
+        meta.setdefault("model", config.model)
+        return meta
+
+    from eda_mcp_client.web.query_resolver import should_route_general_chat
 
     async def _run_chat(client):
-        tools_raw = await client.list_tools()
-        mcp_tools = [
-            {
-                "name": t.name,
-                "title": t.title,
-                "description": t.description,
-                "inputSchema": t.inputSchema,
-            }
-            for t in tools_raw
-        ]
-
         async def with_mcp(fn):
             return await fn(client)
 
         return await run_chat(
             config,
             user_messages,
-            mcp_tools,
+            [],
             with_mcp,
             body.workflow_pending,
             body.workflow_applied,
@@ -820,7 +1351,21 @@ async def chat(body: ChatRequest) -> dict[str, Any]:
         return cached
 
     async def _execute_chat() -> dict[str, Any]:
-        result = await with_client(_run_chat)
+        if should_route_general_chat(last_user, prior_messages, [], workflow_agent=False):
+
+            async def _with_mcp_no_eda(fn):
+                return await fn(None)
+
+            result = await run_chat(
+                config,
+                user_messages,
+                [],
+                _with_mcp_no_eda,
+                body.workflow_pending,
+                body.workflow_applied,
+            )
+        else:
+            result = await with_client(_run_chat)
         _chat_dedup_cache[fp] = (time.monotonic(), result)
         return result
 
@@ -843,7 +1388,13 @@ async def chat(body: ChatRequest) -> dict[str, Any]:
         return result
     except HTTPException:
         raise
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
+        from eda_mcp_client.web.auth_errors import is_keycloak_token_error, session_expired_detail
+
+        if is_keycloak_token_error(exc):
+            raise HTTPException(status_code=401, detail=session_expired_detail(exc)) from exc
         raise HTTPException(status_code=502, detail=format_error(exc)) from exc
     finally:
         async with _chat_inflight_lock:

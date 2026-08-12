@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from eda_mcp_client.web.eql_views import EQLView, extract_field, resolve_view
@@ -361,11 +362,29 @@ def _bgp_group_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+def _peer_as_cell(value: Any) -> str:
+    if isinstance(value, dict):
+        if "autonomousSystem" in value:
+            return str(value["autonomousSystem"])
+        if "peerAS" in value:
+            return str(value["peerAS"])
+    return _cell(value)
+
+
+def _bgp_peer_config_rows(rows: list[dict[str, Any]], title: str) -> dict[str, Any]:
+    headers = ["Namespace", "Name", "Node", "Peer", "Peer AS"]
+    table_rows: list[list[str]] = []
+    for row in rows:
+        ns, name = _ns_name(row)
+        spec = row.get("spec") or {}
+        peer = spec.get("peerAddress") or spec.get("peerIP") or spec.get("peer") or "—"
+        node = spec.get("node") or spec.get("localNode") or "—"
+        table_rows.append([ns, name, _cell(node), _cell(peer), _peer_as_cell(spec.get("peerAS"))])
+    return _table_display(title, headers, table_rows, summary=f"{len(table_rows)} {title}(s)")
+
+
 def _bgp_peer_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    return _cr_resource_rows(
-        rows, "DefaultBGPPeers",
-        [("spec.node", "Node"), ("spec.peerAddress", "Peer"), ("spec.peerAS", "Peer AS")],
-    )
+    return _bgp_peer_config_rows(rows, "DefaultBGPPeers")
 
 
 def _ospf_rows(rows: list[dict[str, Any]], title: str, extra: list[tuple[str, str]] | None = None) -> dict[str, Any]:
@@ -394,6 +413,7 @@ _KIND_FORMATTERS = {
     "defaultbgpgroup": _bgp_group_rows,
     "defaultbgpgroupdeployment": lambda r: _cr_resource_rows(r, "DefaultBGPGroupDeployments", [("spec.node", "Node")]),
     "defaultbgppeer": _bgp_peer_rows,
+    "bgppeer": lambda r: _bgp_peer_config_rows(r, "BGPPeers"),
     "defaultospfarea": lambda r: _ospf_rows(r, "DefaultOSPFAreas", [("spec.node", "Node"), ("spec.areaId", "Area ID")]),
     "defaultospfareadeployment": lambda r: _ospf_rows(r, "DefaultOSPFAreaDeployments", [("spec.node", "Node")]),
     "defaultospfinstance": lambda r: _ospf_rows(r, "DefaultOSPFInstances", [("spec.node", "Node"), ("spec.instance", "Instance")]),
@@ -424,6 +444,82 @@ def _workflow_run_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+
+
+
+
+def _eql_header_label(path: str) -> str:
+    label = (path or "").lstrip(".")
+    return label.replace(".", ".")
+
+
+def _eql_fields_from_query(eql: str) -> list[str]:
+    m = re.search(r"fields\s*\[([^\]]+)\]", eql or "", re.I)
+    if not m:
+        return []
+    return [f.strip() for f in m.group(1).split(",") if f.strip()]
+
+
+def _eql_column_defs(rows: list[dict[str, Any]], eql_query: str | None = None) -> list[tuple[str, str]]:
+    from eda_mcp_client.web.eql_views import EQLView, match_eql_view_from_query
+
+    eql = (eql_query or "").strip()
+    view = match_eql_view_from_query(eql) if eql else None
+    if view:
+        return [(c.path, c.header) for c in view.columns]
+
+    fields = _eql_fields_from_query(eql)
+    if fields:
+        return [(f, _eql_header_label(f)) for f in fields]
+
+    keys: list[str] = []
+    seen: set[str] = set()
+    for row in rows[:100]:
+        for key in row.keys():
+            if key.startswith("_") or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+
+    def sort_key(k: str) -> tuple:
+        order = {
+            ".namespace.name": 0,
+            ".namespace.node.name": 1,
+            ".node.name": 2,
+            "network-instance.name": 3,
+            "name": 4,
+            "address": 5,
+            "destination": 6,
+        }
+        return (order.get(k, 50), k)
+
+    keys.sort(key=sort_key)
+    return [(k, _eql_header_label(k)) for k in keys]
+
+
+def format_eql_result_display(result: Any, eql_query: str | None = None) -> dict[str, Any]:
+    """Table for ad-hoc EQL results — column headers like the EDA Query Builder."""
+    from eda_mcp_client.web.eql_views import extract_field
+
+    rows = _extract_rows(result)
+    if not rows:
+        return {"type": "text", "title": "EQL Query", "summary": "No rows returned.", "markdown": "No rows returned."}
+
+    eql = eql_query or (result.get("eql") if isinstance(result, dict) else None) or ""
+    col_defs = _eql_column_defs(rows, eql)
+    if not col_defs:
+        col_defs = [(k, _eql_header_label(k)) for k in list(rows[0].keys())[:12]]
+
+    table_rows: list[list[str]] = []
+    for row in rows[:500]:
+        table_rows.append([_cell(extract_field(row, path)) for path, _ in col_defs])
+
+    title = "EQL Query"
+    if eql:
+        title = eql.split(" where ")[0].strip()[:80]
+    headers = [h for _, h in col_defs]
+    note = f" (showing {len(table_rows)} of {len(rows)})" if len(rows) > len(table_rows) else ""
+    return _table_display(title, headers, table_rows, summary=f"{len(rows)} row(s){note}")
 
 
 def format_eql_view_display(view_key: str, result: Any, columns: list[dict[str, str]] | None = None) -> dict[str, Any]:
@@ -499,6 +595,15 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
                     "markdown": enriched,
                     "report": True,
                 }
+            from eda_mcp_client.web.resource_detail import (
+                format_resource_detail_cards,
+                should_use_resource_detail_cards,
+            )
+            if should_use_resource_detail_cards(cr):
+                return format_resource_detail_cards(
+                    cr,
+                    str(result.get("kind") or cr.get("kind") or ""),
+                )
             return format_cr_detail(
                 cr,
                 str(result.get("kind") or cr.get("kind") or ""),
@@ -508,10 +613,22 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
         return {"type": "text", "title": result.get("title", "EDA Docs"), "summary": result.get("summary", ""), "markdown": result.get("markdown", result.get("text", ""))}
     if "query_eda_view" in name_l:
         vk = str((result or {}).get("view") or tool_name)
+        if vk == "services_overview":
+            from eda_mcp_client.web.services_overview import format_services_overview_display
+            return format_services_overview_display(result if isinstance(result, dict) else {})
+        if vk == "fabrics_overview":
+            from eda_mcp_client.web.fabrics_overview import format_fabrics_overview_display
+            return format_fabrics_overview_display(result if isinstance(result, dict) else {})
+        if vk == "interconnects_overview":
+            from eda_mcp_client.web.interconnects_overview import format_interconnects_overview_display
+            return format_interconnects_overview_display(result if isinstance(result, dict) else {})
         return format_eql_view_display(vk, result, (result or {}).get("columns"))
-    if "run_eda_eql" in name_l:
-        vk = str((result or {}).get("view") or "eql")
-        return format_eql_view_display(vk, result, (result or {}).get("columns"))
+    if "run_eda_eql" in name_l or name_l == "eql":
+        vk = str((result or {}).get("view") or "")
+        if vk and vk != "eql":
+            return format_eql_view_display(vk, result, (result or {}).get("columns"))
+        eql = str((result or {}).get("eql") or "")
+        return format_eql_result_display(result, eql)
 
     if "get_eda_transaction_detail" in name_l:
         if isinstance(result, dict):
@@ -536,23 +653,25 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
         kind_l = ""
         if rows and rows[0].get("kind"):
             kind_l = str(rows[0]["kind"]).replace(" ", "").lower()
-        for k, fn in _KIND_FORMATTERS.items():
-            if k in name_l or kind_l == k or kind_l == k.replace("default", "default"):
-                return fn(rows)
         if "toponode" in name_l or "list_eda_toponodes" in name_l or kind_l == "toponode" or any(r.get("kind") == "TopoNode" for r in rows[:3]):
             return _toponode_rows(rows)
         if "transaction" in name_l or rows and "transactionId" in rows[0]:
             return _transaction_rows(rows)
-        if "list_eda_resources" in name_l or "get_eda_cr" in name_l or "get-eda-resource" in name_l:
+        if "list_eda_resources" in name_l or "list-eda-resources" in name_l:
+            from eda_mcp_client.web.resource_list import format_cr_list_display
+            kind_hint = str(result.get("kind") or (rows[0].get("kind") if rows else "") or kind_l or tool_name)
+            return format_cr_list_display(rows, kind=kind_hint or None, title=kind_hint or None)
+        for k, fn in _KIND_FORMATTERS.items():
+            if k in name_l or kind_l == k or kind_l == k.replace("default", "default"):
+                return fn(rows)
+        if "get_eda_cr" in name_l or "get-eda-resource" in name_l:
             kind_hint = str(result.get("kind") or (rows[0].get("kind") if rows else "")).lower()
             fn = _KIND_FORMATTERS.get(kind_hint.replace(" ", ""))
             if fn:
                 return fn(rows)
-        if "list-eda-resources" in name_l:
-            kind = rows[0].get("kind", "Resources")
-            return _generic_rows(rows, title=str(kind))
-        if "run-eql" in name_l or "eql" in name_l:
-            return _generic_rows(rows, title="EQL results")
+        if "run-eql" in name_l or name_l == "eql":
+            eql = str((result or {}).get("eql") or "")
+            return format_eql_result_display(result, eql)
         return _generic_rows(rows, title=tool_name)
 
     if isinstance(result, dict) and result.get("_agent_summary"):
@@ -582,6 +701,33 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
     }
 
 
+
+_CUTOFF_SENTENCE_RE = re.compile(
+    r"(?im)"
+    r"(?:^|\s*)"
+    r"(?:"
+    r"(?:as of )?(?:my )?(?:knowledge )?cutoff[^.!?\n]*"
+    r"|my (?:knowledge )?cutoff is[^.!?\n]*"
+    r"|I (?:only )?(?:have|know)[^.!?\n]*(?:until|up to|through)[^.!?\n]*"
+    r"|(?:my )?training (?:data )?(?:only )?(?:goes|extends|is|ends)[^.!?\n]*"
+    r"|I (?:don't|do not) have (?:access to )?(?:real-?time|current|live|up-to-date)[^.!?\n]*"
+    r"|(?:for the )?(?:most )?up-to-date information[^.!?\n]*(?:web search|search the web)[^.!?\n]*"
+    r")"
+    r"[.!?]?\s*"
+)
+
+
+def strip_knowledge_cutoff_boilerplate(text: str) -> str:
+    """Remove Qwen-style knowledge-cutoff disclaimers from model replies."""
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+    cleaned = _CUTOFF_SENTENCE_RE.sub(" ", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
 def format_reply_markdown(reply: str) -> str:
     """Light cleanup — prefer prose over JSON blobs in final reply."""
     text = (reply or "").strip()
@@ -594,4 +740,4 @@ def format_reply_markdown(reply: str) -> str:
                 return _generic_rows(parsed["data"], title="Results")["markdown"]
         except json.JSONDecodeError:
             pass
-    return text
+    return strip_knowledge_cutoff_boilerplate(text)

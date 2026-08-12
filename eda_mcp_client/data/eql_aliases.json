@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "aliases": [
+    {
+      "id": "sros-vprn-rt",
+      "alias": "sros vprn routes",
+      "title": "SROS VPRN IPv4 route-table",
+      "description": "Service VRF routes (protocol often evpn-ifl / bgp-vpn).",
+      "platform": "sros",
+      "category": "routes",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route fields [.namespace.node.name, .namespace.node.sros.state.service.vprn.service-name, ipv4-prefix, protocol, preference, age]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "sros-vprn-nh-resolve",
+      "alias": "sros vprn nexthop",
+      "title": "SROS VPRN resolving nexthop (VXLAN vs LDP)",
+      "description": "Shows nexthop-ip + nexthop-tunnel-type for remote vs local prefixes.",
+      "platform": "sros",
+      "category": "routes",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route.nexthop.resolving-nexthop",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "sros-evpn-family",
+      "alias": "sros evpn family-prefix",
+      "title": "SROS BGP EVPN family-prefix counts",
+      "description": "COUNTER-ONLY: per-neighbor EVPN received/active/sent (no per-route EVPN RIB in EQL).",
+      "platform": "sros",
+      "category": "evpn",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.router.bgp.neighbor.statistics.family-prefix.evpn fields [.namespace.node.name, .namespace.node.sros.state.router.bgp.neighbor.ip-address, received, active, sent]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "sros-ldp-prefixes",
+      "alias": "sros ldp prefixes",
+      "title": "SROS LDP active prefix bindings",
+      "description": "FEC table: ip-prefix, fec-type, operation-type, flags.",
+      "platform": "sros",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.router.ldp.bindings.active.prefixes fields [.namespace.node.name, ip-prefix, fec-type, operation-type, flags]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "sros-ldp-out-label",
+      "alias": "sros ldp out-label",
+      "title": "SROS LDP out-label (nested)",
+      "description": "Nested out-label list; leaf is `label` (+ next-hop, interface-name, status).",
+      "platform": "sros",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.out-label fields [.namespace.node.name, .namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix, .namespace.node.sros.state.router.ldp.bindings.active.prefixes.operation-type, label, next-hop, interface-name, status, metric]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "sros-ldp-in-label",
+      "alias": "sros ldp in-label",
+      "title": "SROS LDP in-label (nested)",
+      "description": "Nested in-label list; leaf is `label`.",
+      "platform": "sros",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.in-label fields [.namespace.node.name, .namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix, .namespace.node.sros.state.router.ldp.bindings.active.prefixes.operation-type, label, id]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "sros-tunnel-table",
+      "alias": "sros tunnel-table",
+      "title": "SROS IPv4 tunnel-table",
+      "description": "Base tunnel-table (protocol=ldp for WAN MPLS FECs).",
+      "platform": "sros",
+      "category": "tunnels",
+      "enabled": true,
+      "eql": ".namespace.node.sros.state.router.tunnel-table.ipv4.tunnel fields [.namespace.node.name, ipv4-prefix, protocol, next-hop, metric, preference]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "srl-ipv4-rt",
+      "alias": "srl ipv4 routes",
+      "title": "SRL IPv4 unicast route-table",
+      "description": "Fabric / service NI IPv4 routes.",
+      "platform": "srl",
+      "category": "routes",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.route-table.ipv4-unicast.route fields [.namespace.node.name, .namespace.node.srl.network-instance.name, ipv4-prefix, route-type, route-owner]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "srl-evpn-t5",
+      "alias": "srl evpn type5",
+      "title": "SRL EVPN type-5 IP-prefix routes",
+      "description": "EVPN IP-prefix (type-5) local-rib.",
+      "platform": "srl",
+      "category": "evpn",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.ip-prefix-route fields [.namespace.node.name, .namespace.node.srl.network-instance.name, ipv4-prefix, next-hop, vni]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "srl-vxlan-vtep",
+      "alias": "srl vxlan vtep",
+      "title": "SRL VXLAN VTEP tunnels",
+      "description": "Fabric VXLAN tunnel endpoints.",
+      "platform": "srl",
+      "category": "tunnels",
+      "enabled": true,
+      "eql": ".namespace.node.srl.tunnel.vxlan-tunnel.vtep fields [.namespace.node.name, index, type, destination]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "normal-alarms",
+      "alias": "active alarms",
+      "title": "Active alarms",
+      "description": "Uncleared namespace alarms.",
+      "platform": "normal",
+      "category": "alarms",
+      "enabled": true,
+      "eql": ".namespace.alarms.v1.alarm where (cleared = \"false\")",
+      "updated_at": "2026-08-12T19:02:17Z"
+    },
+    {
+      "id": "normal-toponodes",
+      "alias": "toponodes",
+      "title": "TopoNodes",
+      "description": "Cluster TopoNode inventory.",
+      "platform": "normal",
+      "category": "ops",
+      "enabled": true,
+      "eql": ".namespace.resources.cr.core_eda_nokia_com.v1.toponode fields [name, .namespace.name, spec.operatingSystem, status.node-state]",
+      "updated_at": "2026-08-12T19:02:17Z"
+    }
+  ]
+}

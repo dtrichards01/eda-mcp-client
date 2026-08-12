@@ -25,11 +25,11 @@ def test_show_all_vnets_routes_to_list():
     assert auto[0]["arguments"]["resource_type"] == "virtualnetwork"
 
 
-def test_list_all_fabrics_routes_to_list():
+def test_list_all_fabrics_routes_to_overview():
     assert plan_detail_query("list all fabrics") is None
     call = _list_call("list all fabrics")
-    assert call["name"] == "list_eda_resources"
-    assert call["arguments"]["resource_type"] == "fabric"
+    assert call["name"] == "query_eda_view"
+    assert call["arguments"]["view"] == "fabrics_overview"
 
 
 def test_get_all_topnodes_routes_to_list():
@@ -93,9 +93,9 @@ def test_get_vnets_routes_to_list():
     _assert_list_vnets("get vnets")
 
 
-def test_get_fabric_routes_to_list():
+def test_get_fabric_routes_to_overview():
     call = _list_call("get fabric")
-    assert call["arguments"]["resource_type"] == "fabric"
+    assert call["arguments"]["view"] == "fabrics_overview"
 
 
 def test_get_vnet_instance_routes_to_detail():
@@ -176,3 +176,48 @@ def test_workflow_write_tools_only_for_workflow_queries():
     assert not needs_workflow_write_tools("show vnets")
     assert not needs_workflow_write_tools("weather conditions")
     assert not needs_workflow_write_tools("give me a report for Paris")
+
+
+def test_vni_pool_routes_to_allocations_view():
+    from eda_mcp_client.web.eql_filters import allocation_pool_in_query, is_allocations_query, parse_query_filters
+    from eda_mcp_client.web.eql_views import match_eql_plans_from_query
+
+    assert allocation_pool_in_query("show vni-pool allocations")
+    assert allocation_pool_in_query("nb-clab3tier-asn-pool")
+    assert is_allocations_query("vni-pool")
+    filters = parse_query_filters("show nb-clab3tier-asn-pool allocations")
+    assert filters.pool == "nb-clab3tier-asn-pool"
+    plans = match_eql_plans_from_query("show vni-pool allocations")
+    assert plans and plans[0].view.key == "allocations"
+    assert plans[0].filters.pool == "vni-pool"
+
+
+def test_allocation_pool_suggestions_from_display():
+    from eda_mcp_client.web.query_resolver import allocation_pool_suggestions_from_display
+
+    display = {
+        "type": "table",
+        "headers": ["Key", "Value", "Pool", "Type", "Namespace"],
+        "rows": [
+            ["bd-bd-1", "101", "evi-pool", "Index", "ns"],
+            ["bd-bd-1", "200", "vni-pool", "Index", "ns"],
+        ],
+    }
+    sugs = allocation_pool_suggestions_from_display(display)
+    assert len(sugs) == 2
+    assert sugs[0].command == "show evi-pool allocations"
+
+
+def test_bgp_state_followup_from_context() -> None:
+    from eda_mcp_client.web.query_resolver import plan_oper_state_followup_from_context
+
+    prior = [
+        {"role": "user", "content": "show all bgp sessions"},
+        {"role": "assistant", "content": "**BGPPeers(s)** — 236 DefaultBGPPeers(s)\n| Namespace | Name | ..."},
+    ]
+    plan = plan_oper_state_followup_from_context("current state", prior)
+    assert plan is not None
+    names = [c["name"] for c in plan.tool_calls]
+    assert names == ["query_eda_view", "query_eda_view"]
+    views = [c["arguments"]["view"] for c in plan.tool_calls]
+    assert "bgp_peer_session_state" in views

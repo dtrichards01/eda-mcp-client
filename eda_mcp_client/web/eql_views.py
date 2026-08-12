@@ -52,20 +52,47 @@ class EQLView:
         return [{"path": c.path, "header": c.header} for c in self.columns]
 
 
+_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    ".node.name": (".namespace.node.name", "node.name", ".node.name"),
+    "prefix": ("prefix", "ipv4-prefix", "ipv6-prefix"),
+    "ipv4-prefix": ("prefix", "ipv4-prefix"),
+    "ipv6-prefix": ("prefix", "ipv6-prefix"),
+    "network-instance.name": (".namespace.node.srl.network-instance.name", "network-instance.name", "name"),
+    ".namespace.node.srl.network-instance.name": (".namespace.node.srl.network-instance.name", "network-instance.name", "name"),
+}
+
+
+def _walk_dotted(row: dict[str, Any], path: str) -> Any:
+    val_any: Any = row
+    for part in path.lstrip(".").split("."):
+        if not isinstance(val_any, dict):
+            return None
+        val_any = val_any.get(part)
+    return val_any
+
+
 def extract_field(row: dict[str, Any], path: str) -> Any:
     """Read a dotted field from an EQL row; unwraps {autonomousSystem: N} AS objects."""
-    if path.startswith("."):
-        val = row.get(path)
-    else:
-        val = row.get(path)
+    candidates = _FIELD_ALIASES.get(path, (path,))
+    val = None
+    for candidate in candidates:
+        if candidate.startswith("."):
+            val = row.get(candidate)
+        else:
+            val = row.get(candidate)
+            if val is None:
+                val = _walk_dotted(row, candidate)
+        if val is not None:
+            break
+    if val is None and path in ("network-instance.name", ".namespace.node.srl.network-instance.name"):
+        for key in (".namespace.node.srl.network-instance.name", "network-instance.name", "name"):
+            val = row.get(key)
+            if val is not None:
+                break
         if val is None:
-            val_any: Any = row
-            for part in path.split("."):
-                if not isinstance(val_any, dict):
-                    val_any = None
-                    break
-                val_any = val_any.get(part)
-            val = val_any
+            ni = row.get("network-instance")
+            if isinstance(ni, dict):
+                val = ni.get("name")
     if isinstance(val, dict) and "autonomousSystem" in val:
         return val.get("autonomousSystem")
     return val
@@ -276,6 +303,538 @@ EQL_VIEWS: tuple[EQLView, ...] = (
         description="Interface operational state per node.",
     ),
     EQLView(
+        key="bgp_peer_session_state",
+        label="BGP Peer Session State",
+        eql=(
+            ".namespace.resources.cr.protocols_eda_nokia_com.v2.bgppeer "
+            "fields [name, .namespace.name, spec.node, spec.peerAddress, "
+            "status.sessionState, status.operationalState, status.peerAS]"
+        ),
+        columns=(
+            EQLColumn(".namespace.name", "Namespace"),
+            EQLColumn("name", "Peer"),
+            EQLColumn("spec.node", "Node"),
+            EQLColumn("spec.peerAddress", "Peer Address"),
+            EQLColumn("status.sessionState", "Session State"),
+            EQLColumn("status.operationalState", "Oper State"),
+            EQLColumn("status.peerAS", "Peer AS"),
+        ),
+        aliases=(
+            "bgp session state",
+            "bgp sessions state",
+            "bgp peer session state",
+            "bgp peer session",
+            "bgp session status",
+            "bgp peer status",
+            "bgp established",
+            "bgp peers established",
+            "show bgp peers",
+            "show bgp sessions",
+        ),
+        description="Operational BGP peer session state (Established, Idle, etc.).",
+        name_filter_field="name",
+    ),
+    EQLView(
+        key="default_bgp_peer_session_state",
+        label="Default BGP Peer Session State",
+        eql=(
+            ".namespace.resources.cr.protocols_eda_nokia_com.v2.defaultbgppeer "
+            "fields [name, .namespace.name, spec.node, spec.peerAddress, "
+            "status.sessionState, status.operationalState, status.peerAS]"
+        ),
+        columns=(
+            EQLColumn(".namespace.name", "Namespace"),
+            EQLColumn("name", "Peer"),
+            EQLColumn("spec.node", "Node"),
+            EQLColumn("spec.peerAddress", "Peer Address"),
+            EQLColumn("status.sessionState", "Session State"),
+            EQLColumn("status.operationalState", "Oper State"),
+            EQLColumn("status.peerAS", "Peer AS"),
+        ),
+        aliases=(
+            "default bgp peer session state",
+            "default bgp session state",
+            "default bgp peer status",
+        ),
+        description="Operational DefaultBGP peer session state.",
+        name_filter_field="name",
+    ),
+    EQLView(
+        key="mac_table",
+        label="MAC Address Table",
+        eql=(
+            ".namespace.node.srl.network-instance.bridge-table.mac-table.mac "
+            "fields [address, destination, type, last-update, .namespace.node.name, .namespace.node.srl.network-instance.name]"
+        ),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("address", "MAC Address"),
+            EQLColumn("destination", "Destination"),
+            EQLColumn("type", "Type"),
+            EQLColumn("last-update", "Last Update"),
+        ),
+        aliases=(
+            "mac address table",
+            "mac address-table",
+            "mac table",
+            "mac-table",
+            "mactable",
+            "bridge table mac",
+            "show mac",
+            "active mac table",
+            "active mac",
+            "fdb",
+            "forwarding database",
+        ),
+        description=(
+            "SR Linux MAC entries from node state "
+            "(network-instance bridge-table mac-table mac). Filter: node leaf-1, for bd-1."
+        ),
+    ),
+    EQLView(
+        key="alarms_active",
+        label="Active Alarms",
+        eql=(
+            '.namespace.alarms.v1.alarm fields [name, severity, description, cleared, resource, '
+            '.namespace.name] where (cleared = "false")'
+        ),
+        columns=(
+            EQLColumn(".namespace.name", "Namespace"),
+            EQLColumn("name", "Alarm"),
+            EQLColumn("severity", "Severity"),
+            EQLColumn("description", "Description"),
+            EQLColumn("resource", "Resource"),
+            EQLColumn("cleared", "Cleared"),
+        ),
+        aliases=(
+            "alarms",
+            "alarm",
+            "active alarms",
+            "open alarms",
+            "uncleared alarms",
+            "show alarms",
+            "list alarms",
+        ),
+        description="Operational alarms (uncleared) from .namespace.alarms.v1.alarm.",
+        name_filter_field="name",
+    ),
+    EQLView(
+        key="alarms_all",
+        label="All Alarms",
+        eql=(
+            ".namespace.alarms.v1.alarm fields [name, severity, description, cleared, resource, "
+            ".namespace.name]"
+        ),
+        columns=(
+            EQLColumn(".namespace.name", "Namespace"),
+            EQLColumn("name", "Alarm"),
+            EQLColumn("severity", "Severity"),
+            EQLColumn("description", "Description"),
+            EQLColumn("resource", "Resource"),
+            EQLColumn("cleared", "Cleared"),
+        ),
+        aliases=(
+            "all alarms",
+            "cleared alarms",
+            "alarm history",
+        ),
+        description="All operational alarms including cleared.",
+        name_filter_field="name",
+    ),
+    EQLView(
+        key="srl_route_table_ipv4",
+        label="SR Linux IPv4 Route Table",
+        eql=(
+            ".namespace.node.srl.network-instance.route-table.ipv4-unicast.route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("route-type", "Route Type"),
+            EQLColumn("next-hop", "Next Hop"),
+        ),
+        aliases=(
+            "ipv4 route table",
+            "ipv4 routes",
+            "ip v4 route table",
+            "ipv4 unicast routes",
+        ),
+        description="SR Linux IPv4 unicast routes (network-instance route-table ipv4-unicast).",
+    ),
+    EQLView(
+        key="srl_route_table_ipv6",
+        label="SR Linux IPv6 Route Table",
+        eql=(
+            ".namespace.node.srl.network-instance.route-table.ipv6-unicast.route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("prefix", "Prefix"),
+            EQLColumn("route-type", "Route Type"),
+            EQLColumn("next-hop", "Next Hop"),
+        ),
+        aliases=(
+            "ipv6 route table",
+            "ipv6 routes",
+            "ip v6 route table",
+            "ipv6 unicast routes",
+        ),
+        description="SR Linux IPv6 unicast routes (network-instance route-table ipv6-unicast).",
+    ),
+    EQLView(
+        key="srl_route_table",
+        label="SR Linux Route Table",
+        eql=(
+            ".namespace.node.srl.network-instance.route-table.ipv4-unicast.route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("route-type", "Route Type"),
+            EQLColumn("next-hop", "Next Hop"),
+        ),
+        aliases=(
+            "route table",
+            "routing table",
+            "ip route table",
+            "ip routes",
+            "underlay routes",
+            "underlay route table",
+            "show routes",
+        ),
+        description="SR Linux route table — prefer srl_route_table_ipv4 or ipv6 when AFI is known.",
+    ),
+    EQLView(
+        key="srl_evpn_rt1_ead",
+        label="EVPN Type 1 (Ethernet AD)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-in-post.ethernet-ad-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 1", "ethernet ad routes", "ead routes"),
+        description="SR Linux EVPN type 1 Ethernet Auto-Discovery routes.",
+    ),
+    EQLView(
+        key="srl_evpn_rt2_mac_ip",
+        label="EVPN Type 2 (MAC/IP)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.mac-ip-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 2", "mac ip routes", "mac-ip routes"),
+        description="SR Linux EVPN type 2 MAC/IP routes.",
+    ),
+    EQLView(
+        key="srl_evpn_rt3_imet",
+        label="EVPN Type 3 (IMET)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-in-post.imet-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 3", "imet routes"),
+        description="SR Linux EVPN type 3 IMET routes.",
+    ),
+    EQLView(
+        key="srl_evpn_rt4_es",
+        label="EVPN Type 4 (Ethernet Segment)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-in-post.ethernet-segment-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 4", "ethernet segment routes", "esi routes"),
+        description="SR Linux EVPN type 4 Ethernet Segment routes.",
+    ),
+    EQLView(
+        key="srl_evpn_rt5_ip_prefix",
+        label="EVPN Type 5 (IP Prefix)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.ip-prefix-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=(
+            "evpn type 5",
+            "ip prefix routes",
+            "ip-prefix routes",
+            "advertised ip prefixes",
+            "ip prefixes advertised",
+        ),
+        description="SR Linux EVPN type-5 IP-prefix routes (local-rib default). Path-only; filter on EQL tab.",
+    ),
+    EQLView(
+        key="srl_evpn_rt5_ip_prefix_local",
+        label="EVPN Type 5 (IP Prefix local-rib)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.ip-prefix-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 5 local", "local-rib ip-prefix", "srl evpn local-rib type 5"),
+        description="SR Linux EVPN type-5 IP prefix routes (local-rib).",
+    ),
+    EQLView(
+        key="srl_evpn_rt5_ip_prefix_rib_in",
+        label="EVPN Type 5 (IP Prefix rib-in-post)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-in-post.ip-prefix-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 5 rib-in", "rib-in-post ip-prefix"),
+        description="SR Linux EVPN type-5 IP prefix routes (rib-in-post).",
+    ),
+    EQLView(
+        key="srl_evpn_rt5_ip_prefix_rib_out",
+        label="EVPN Type 5 (IP Prefix rib-out-post)",
+        eql=(
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-out-post.ip-prefix-route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(".namespace.node.srl.network-instance.name", "Network Instance"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("neighbor", "Neighbor"),
+            EQLColumn("valid-route", "Valid"),
+            EQLColumn("best-route", "Best"),
+        ),
+        aliases=("evpn type 5 rib-out", "rib-out-post ip-prefix", "advertised type 5"),
+        description="SR Linux EVPN type-5 IP-prefix routes (rib-out-post / advertised).",
+    ),
+    EQLView(
+        key="srl_vxlan_vtep",
+        label="SR Linux VXLAN VTEPs",
+        eql=(
+            ".namespace.node.srl.tunnel.vxlan-tunnel.vtep "
+            "fields [address, .namespace.node.name]"
+        ),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("address", "VTEP"),
+        ),
+        aliases=("vxlan vtep", "srl vtep", "vxlan tunnel vtep"),
+        description="SR Linux VXLAN tunnel VTEP entries.",
+    ),
+    EQLView(
+        key="sros_evpn_mac_routes",
+        label="SROS VPLS FDB MAC",
+        eql=(
+            ".namespace.node.sros.state.service.vpls.fdb.mac "
+            "fields [.namespace.node.name, service-name, mac-address]"
+        ),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("service-name", "Service"),
+            EQLColumn("mac-address", "MAC"),
+        ),
+        aliases=("sros evpn mac", "sros mac routes", "timos evpn mac", "sros vpls fdb"),
+        description="SR OS VPLS FDB MAC entries (EQL has no per-route EVPN MAC RIB; use VPLS FDB).",
+    ),
+    EQLView(
+        key="sros_router_evpn_ip_prefix_routes",
+        label="SROS BGP EVPN family-prefix counts",
+        eql=(
+            ".namespace.node.sros.state.router.bgp.neighbor.statistics.family-prefix.evpn"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("ip-address", "Neighbor"),
+            EQLColumn("received", "Received"),
+            EQLColumn("active", "Active"),
+            EQLColumn("sent", "Sent"),
+        ),
+        aliases=(
+            "show router bgp routes evpn ip-prefix",
+            "router bgp routes evpn ip-prefix",
+            "bgp evpn ip-prefix routes",
+            "sros router evpn ip prefix",
+            "sros evpn family-prefix",
+        ),
+        description=(
+            "SR OS per-neighbor EVPN family-prefix stats (EQL has no per-route EVPN RIB). "
+            "For prefixes: use sros_evpn_ip_prefix_routes (VPRN RT) or CLI `show router bgp routes evpn`."
+        ),
+    ),
+    EQLView(
+        key="sros_evpn_ip_prefix_routes",
+        label="SROS VPRN IPv4 Route Table",
+        eql=(
+            ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("service-name", "Service"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("protocol", "Protocol"),
+            EQLColumn("next-hop", "Next Hop"),
+        ),
+        aliases=(
+            "sros evpn ip prefix",
+            "sros ip prefix routes",
+            "timos evpn ip-prefix",
+            "vprn evpn ip-prefix",
+            "sros vprn route table",
+            "vprn route-table",
+        ),
+        description=(
+            "SR OS VPRN IPv4 route-table (protocol often evpn-ifl / bgp-vpn). "
+            "Per-prefix EVPN BGP RIB is CLI-only: `show router bgp routes evpn`."
+        ),
+    ),
+    EQLView(
+        key="sros_base_route_table_ipv4",
+        label="SROS Base IPv4 Route Table",
+        eql=(
+            ".namespace.node.sros.state.router.route-table.unicast.ipv4.route"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("protocol", "Protocol"),
+            EQLColumn("next-hop", "Next Hop"),
+        ),
+        aliases=("sros base route table", "sros router route-table", "base ipv4 routes"),
+        description="SR OS Base router IPv4 unicast route-table.",
+    ),
+    EQLView(
+        key="sros_bgp_family_prefix_vpn_ipv4",
+        label="SROS BGP VPN-IPv4 family-prefix counts",
+        eql=(
+            ".namespace.node.sros.state.router.bgp.neighbor.statistics.family-prefix.vpn-ipv4"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("ip-address", "Neighbor"),
+            EQLColumn("received", "Received"),
+            EQLColumn("active", "Active"),
+            EQLColumn("sent", "Sent"),
+        ),
+        aliases=("sros vpn-ipv4 counts", "family-prefix vpn-ipv4", "vpn-ipv4 family-prefix"),
+        description="SR OS per-neighbor VPN-IPv4 family-prefix stats. Per-prefix VPNv4 RIB: CLI `show router bgp routes vpn-ipv4`.",
+    ),
+    EQLView(
+        key="sros_bgp_routes_per_family_evpn",
+        label="SROS BGP routes-per-family EVPN",
+        eql=(
+            ".namespace.node.sros.state.router.bgp.statistics.routes-per-family.evpn "
+            "fields [.namespace.node.name, received, active, sent]"
+        ),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("received", "Received"),
+            EQLColumn("active", "Active"),
+            EQLColumn("sent", "Sent"),
+        ),
+        aliases=("sros routes-per-family evpn", "bgp routes-per-family evpn"),
+        description="SR OS global BGP EVPN routes-per-family counters.",
+    ),
+    EQLView(
+        key="sros_ldp_active_prefixes",
+        label="SROS LDP Active Prefix Bindings",
+        eql=(
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("ip-prefix", "Prefix"),
+            EQLColumn("fec-type", "FEC"),
+            EQLColumn("operation-type", "Op"),
+            EQLColumn("flags", "Flags"),
+        ),
+        aliases=("sros ldp", "ldp bindings", "ldp active prefixes"),
+        description="SR OS LDP active prefix bindings (labels are nested in-label/out-label tables).",
+    ),
+    EQLView(
+        key="sros_ldp_out_label",
+        label="SROS LDP Out Labels",
+        eql=(
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.out-label "
+            "fields [.namespace.node.name, "
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix, "
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.operation-type, "
+            "label, next-hop, interface-name, status]"
+        ),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(
+                ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix",
+                "Prefix",
+            ),
+            EQLColumn("label", "Out Label"),
+            EQLColumn("next-hop", "Next Hop"),
+            EQLColumn("interface-name", "Interface"),
+            EQLColumn("status", "Status"),
+        ),
+        aliases=("sros ldp out-label", "ldp out-label", "ldp egress label"),
+        description="SR OS LDP nested out-label rows (leaf field `label`).",
+    ),
+    EQLView(
+        key="sros_ldp_in_label",
+        label="SROS LDP In Labels",
+        eql=(
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.in-label "
+            "fields [.namespace.node.name, "
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix, "
+            ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.operation-type, "
+            "label, id]"
+        ),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn(
+                ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix",
+                "Prefix",
+            ),
+            EQLColumn("label", "In Label"),
+            EQLColumn("id", "ID"),
+        ),
+        aliases=("sros ldp in-label", "ldp in-label", "ldp ingress label"),
+        description="SR OS LDP nested in-label rows (leaf field `label`).",
+    ),
+    EQLView(
+        key="sros_tunnel_table_ipv4",
+        label="SROS IPv4 Tunnel Table",
+        eql=(
+            ".namespace.node.sros.state.router.tunnel-table.ipv4.tunnel"),
+        columns=(
+            EQLColumn(".namespace.node.name", "Node"),
+            EQLColumn("ipv4-prefix", "Prefix"),
+            EQLColumn("protocol", "Protocol"),
+            EQLColumn("next-hop", "Next Hop"),
+            EQLColumn("metric", "Metric"),
+        ),
+        aliases=("sros tunnel table", "tunnel-table ipv4", "mpls tunnel table"),
+        description="SR OS Base IPv4 tunnel-table.",
+    ),
+    EQLView(
         key="topolink_state",
         label="TopoLink State",
         eql=(
@@ -317,7 +876,9 @@ def resolve_view(key: str | None) -> EQLView | None:
 
 
 _FIELD_HINTS = re.compile(
-    r"\b(vni|evi|asn|as number|as numbers|autonomous system|oper state|link state|allocation|allocations|allocated|fields? \[)\b",
+    r"\b(vni|evi|asn|as number|as numbers|autonomous system|oper state|session state|bgp session|"
+    r"bgp peer state|link state|allocation|allocations|allocated|mac address|mac table|mac-table|"
+    r"address-table|alarms?|evpn|ip[- ]?prefix|overlay|underlay|route type|fields? \[)\b",
     re.I,
 )
 
@@ -460,6 +1021,13 @@ def match_eql_plans_from_query(query: str) -> list[EQLPlan]:
         if view:
             return [EQLPlan(view=view, filters=filters)]
 
+    from eda_mcp_client.web.eql_filters import allocation_pool_in_query
+
+    if allocation_pool_in_query(query):
+        view = VIEWS_BY_KEY.get("allocations")
+        if view:
+            return [EQLPlan(view=view, filters=filters)]
+
     requested_fields = parse_requested_fields(query)
     if len(requested_fields) >= 2:
         composed = compose_service_field_plans(query, requested_fields, filters)
@@ -474,6 +1042,19 @@ def match_eql_plans_from_query(query: str) -> list[EQLPlan]:
         views = _service_field_views(q, "vni", filters)
         if views:
             return [EQLPlan(view=v, filters=filters) for v in views]
+
+    if "alarm" in q:
+        if filters.cleared == "true" or "all alarms" in q or "cleared alarm" in q:
+            view = VIEWS_BY_KEY.get("alarms_all")
+        else:
+            view = VIEWS_BY_KEY.get("alarms_active")
+        if view:
+            return [EQLPlan(view=view, filters=filters)]
+
+    if re.search(r"\bmac\b", q) and re.search(r"\b(?:table|address|fdb)\b", q):
+        view = VIEWS_BY_KEY.get("mac_table")
+        if view:
+            return [EQLPlan(view=view, filters=filters)]
 
     best: tuple[int, EQLView] | None = None
     for view in EQL_VIEWS:

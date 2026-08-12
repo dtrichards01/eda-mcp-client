@@ -69,7 +69,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="protocols_eda_nokia_com",
         version="v2",
         kind="defaultbgppeer",
-        aliases=('default bgp peer', 'default bgp peers', 'bgp peer', 'bgp peers', 'defaultbgppeer'),
+        aliases=('default bgp peer', 'default bgp peers', 'bgp peer', 'bgp peers', 'defaultbgppeer', 'bgp session', 'bgp sessions'),
     ),
     CRDefinition(
         key="artifact",
@@ -1189,7 +1189,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="protocols_eda_nokia_com",
         version="v1",
         kind="bgppeer",
-        aliases=('bgp peer', 'bgp peers', 'bgppeer'),
+        aliases=('bgp peer', 'bgp peers', 'bgppeer', 'bgp session', 'bgp sessions'),
     ),
     CRDefinition(
         key="branch",
@@ -2072,6 +2072,8 @@ def resolve_cr(resource_type: str | None) -> CRDefinition | None:
     return None
 
 
+_FILTER_VERB_RE = re.compile(r"\bfilter\s+(?:to|by|for)\b", re.I)
+
 _LIST_RE = re.compile(
     r"\b(list|show|display|get|fetch|all|every)\b",
     re.I,
@@ -2102,7 +2104,7 @@ def _is_list_query(query: str) -> bool:
         "workflow definitions", "workflow definition",
     ):
         return True
-    if resolve_cr(q):
+    if resolve_cr(q) and not _FILTER_VERB_RE.search(q):
         return True
     for cr in CR_CATALOG:
         for alias in cr.aliases:
@@ -2128,11 +2130,13 @@ def match_cr_from_query(query: str) -> CRDefinition | None:
                 x in q for x in ("default", "interface", "topolink", "topo link")
             ):
                 continue
-            if a == "service" and "router" not in q:
+            if a in ("service", "services") and "router" not in q:
                 continue
             if a in ("namespace", "namespaces") and any(
                 x in q for x in ("fabric_namespace", "fabric namespace")
             ):
+                continue
+            if a in ("filter", "filters") and _FILTER_VERB_RE.search(q):
                 continue
             if a in ("interface", "interfaces") and any(
                 x in q for x in ("breakout", "default", "ospf", "bgp", "system", "irb", "edge", "mpls", "ldp", "routed", "bridge")

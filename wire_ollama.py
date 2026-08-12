@@ -35,14 +35,14 @@ ollama_base = probe_ollama()
 print(f"Ollama base: {ollama_base}")
 
 # pick a tool-capable model if installed
-default_model = "llama3.2"
+default_model = "qwen3:8b"
 try:
     import httpx
 
     tags = httpx.get(f"{ollama_base}/api/tags", timeout=3.0).json().get("models", [])
     names = [m.get("name", "").split(":")[0] for m in tags]
     chosen = None
-    for preferred in ("llama3.2", "llama3.1", "qwen2.5", "mistral", "gemma2"):
+    for preferred in ("qwen3", "qwen2.5", "llama3.2", "llama3.1", "mistral", "gemma2"):
         if preferred in names:
             chosen = preferred
             break
@@ -67,7 +67,7 @@ new_load = '''    @classmethod
         if provider == "ollama":
             api_base = os.getenv("CHAT_API_BASE", "http://127.0.0.1:11434/v1").rstrip("/")
             api_key = os.getenv("CHAT_API_KEY", "ollama").strip() or "ollama"
-            model = os.getenv("CHAT_MODEL", "llama3.2")
+            model = os.getenv("CHAT_MODEL", "qwen3:8b")
         elif provider == "openai":
             api_key = os.getenv("CHAT_API_KEY", "").strip()
             if not api_key:
@@ -165,7 +165,7 @@ if "CHAT_PROVIDER=ollama" not in ex:
 CHAT_PROVIDER=ollama
 CHAT_API_BASE=http://127.0.0.1:11434/v1
 CHAT_API_KEY=ollama
-CHAT_MODEL=llama3.2
+CHAT_MODEL=qwen3:8b
 CHAT_ENABLE_WEB=true
 CHAT_VERIFY_SSL=false
 

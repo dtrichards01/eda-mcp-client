@@ -11,14 +11,28 @@ if TYPE_CHECKING:
 _KNOWN_POOLS = (
     "evi-pool",
     "vni-pool",
+    "asn-pool",
     "eda-isl-ipv6",
     "group-tag-pool-local",
 )
 
+# Short names users say in follow-ups ("filter to asn" -> asn-pool)
+ALLOCATION_POOL_SHORTCUTS: dict[str, str] = {
+    "asn": "asn-pool",
+    "evi": "evi-pool",
+    "vni": "vni-pool",
+    "ip": "ip-pool",
+}
+
+_FOR_STOPWORDS = frozenset({"this", "it", "that", "service", "services", "them", "one"})
+
+SRL_NETWORK_INSTANCE_NAME = ".namespace.node.srl.network-instance.name"
+SRL_NODE_NAME = ".namespace.node.name"
+
 _NAME_PATTERNS = (
     re.compile(r'["\']([a-zA-Z][a-zA-Z0-9_-]+)["\']'),
     re.compile(r"\bfor\s+([a-zA-Z][a-zA-Z0-9_-]+)\b", re.I),
-    re.compile(r"\b(router-[a-zA-Z0-9_-]+|bd-[a-zA-Z0-9_-]+)\b", re.I),
+    re.compile(r"\b(router-[a-zA-Z0-9_-]+|bd-[a-zA-Z0-9_-]+|vnet-[a-zA-Z0-9_-]+)\b", re.I),
 )
 
 
@@ -26,6 +40,11 @@ _NAME_PATTERNS = (
 class QueryFilters:
     name: str | None = None
     pool: str | None = None
+    node: str | None = None
+    network_instance: str | None = None
+    mac_address: str | None = None
+    prefix: str | None = None
+    cleared: str | None = None
 
     def to_dict(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -33,13 +52,144 @@ class QueryFilters:
             out["name"] = self.name
         if self.pool:
             out["pool"] = self.pool
+        if self.node:
+            out["node"] = self.node
+        if self.network_instance:
+            out["network_instance"] = self.network_instance
+        if self.mac_address:
+            out["mac_address"] = self.mac_address
+        if self.prefix:
+            out["prefix"] = self.prefix
+        if self.cleared:
+            out["cleared"] = self.cleared
         return out
 
     @classmethod
     def from_dict(cls, data: dict[str, str] | None) -> "QueryFilters":
         if not data:
             return cls()
-        return cls(name=data.get("name") or None, pool=data.get("pool") or None)
+        return cls(
+            name=data.get("name") or None,
+            pool=data.get("pool") or None,
+            node=data.get("node") or None,
+            network_instance=data.get("network_instance") or None,
+            mac_address=data.get("mac_address") or None,
+            prefix=data.get("prefix") or None,
+            cleared=data.get("cleared") or None,
+        )
+
+
+_ALLOCATION_POOL_RE = re.compile(
+    r"\b([a-zA-Z0-9][\w-]*-pool|nb-[\w-]+(?:ipv4|ipv6))\b",
+    re.I,
+)
+
+
+def allocation_pool_in_query(query: str) -> bool:
+    '''True when the query names an allocation pool (evi-pool, asn-pool, nb-eda-isl-ipv4, etc.).'''
+    q = (query or "").strip()
+    if not q:
+        return False
+    ql = q.lower()
+    for p in _KNOWN_POOLS:
+        if p in ql:
+            return True
+    return bool(_ALLOCATION_POOL_RE.search(q))
+
+
+
+_MAC_COLON_RE = re.compile(r"\b([0-9a-f]{2}(?::[0-9a-f]{2}){5})\b", re.I)
+_MAC_DASH_RE = re.compile(r"\b([0-9a-f]{2}(?:-[0-9a-f]{2}){5})\b", re.I)
+_MAC_DOT_RE = re.compile(r"\b([0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4})\b", re.I)
+_IPV4_PREFIX_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})\b")
+_IPV4_HOST_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+_IPV6_PREFIX_RE = re.compile(
+    r"\b((?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]+/\d{1,3})\b",
+    re.I,
+)
+_LOOKUP_INTENT_RE = re.compile(
+    r"\b(?:where is|where's|wheres|find|lookup|locate|search for|which node|on which)\b",
+    re.I,
+)
+
+
+def normalize_mac_address(value: str) -> str:
+    raw = (value or "").strip().lower()
+    raw = raw.replace("-", ":").replace(".", "")
+    if len(raw) == 12 and ":" not in raw:
+        return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
+    if "." in value and _MAC_DOT_RE.search(value):
+        m = _MAC_DOT_RE.search(value)
+        if m:
+            parts = m.group(1).lower().split(".")
+            return ":".join(f"{int(p, 16):04x}"[2:] for p in parts)
+    return raw
+
+
+def parse_mac_address(query: str) -> str | None:
+    q = query or ""
+    for pat in (_MAC_COLON_RE, _MAC_DASH_RE, _MAC_DOT_RE):
+        m = pat.search(q)
+        if m:
+            return normalize_mac_address(m.group(1))
+    return None
+
+
+def parse_ip_prefix(query: str) -> tuple[str, str] | None:
+    """Return (prefix, afi) where afi is ipv4 or ipv6."""
+    q = query or ""
+    m6 = _IPV6_PREFIX_RE.search(q)
+    if m6:
+        return m6.group(1), "ipv6"
+    m4 = _IPV4_PREFIX_RE.search(q)
+    if m4:
+        return m4.group(1), "ipv4"
+    if _LOOKUP_INTENT_RE.search(q) or re.search(r"\bprefix\b", q, re.I):
+        mhost = _IPV4_HOST_RE.search(q)
+        if mhost:
+            host = mhost.group(1)
+            if host.count(".") == 3:
+                return f"{host}/32", "ipv4"
+    return None
+
+
+def is_mac_lookup_intent(query: str) -> bool:
+    q = query or ""
+    if parse_mac_address(q):
+        return True
+    if not _LOOKUP_INTENT_RE.search(q):
+        return False
+    return bool(re.search(r"\b(?:mac|mac address|mac-address|fdb)\b", q, re.I))
+
+
+def is_prefix_lookup_intent(query: str) -> bool:
+    q = query or ""
+    if parse_ip_prefix(q):
+        return True
+    if not _LOOKUP_INTENT_RE.search(q):
+        return False
+    return bool(re.search(r"\b(?:prefix|route|subnet|network)\b", q, re.I))
+
+
+def parse_mac_from_messages(messages: list[dict] | None) -> str | None:
+    if not messages:
+        return None
+    for m in reversed(messages):
+        mac = parse_mac_address(m.get("content") or "")
+        if mac:
+            return mac
+    return None
+
+
+def parse_prefix_from_messages(messages: list[dict] | None) -> tuple[str, str] | None:
+    if not messages:
+        return None
+    for m in reversed(messages):
+        pref = parse_ip_prefix(m.get("content") or "")
+        if pref:
+            return pref
+    return None
+
 
 
 def parse_query_filters(query: str) -> QueryFilters:
@@ -53,13 +203,59 @@ def parse_query_filters(query: str) -> QueryFilters:
             pool = p
             break
 
+    if not pool:
+        m = _ALLOCATION_POOL_RE.search(q)
+        if m:
+            pool = m.group(1)
+
     for pat in _NAME_PATTERNS:
         m = pat.search(q)
         if m:
-            name = m.group(1)
+            candidate = m.group(1)
+            if candidate.lower() in _FOR_STOPWORDS:
+                continue
+            name = candidate
             break
 
-    return QueryFilters(name=name, pool=pool)
+    node: str | None = None
+    m_node = re.search(r"\bnode\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", q, re.I)
+    if m_node:
+        node = m_node.group(1)
+
+    network_instance: str | None = None
+    m_ni = re.search(
+        r"\b(?:network[- ]instance|networinstance|ni)\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b",
+        q,
+        re.I,
+    )
+    if not m_ni:
+        m_ni = re.search(r"\bnetwork-instance\s+([a-zA-Z][a-zA-Z0-9_-]+)\s+ipv[46]\b", q, re.I)
+    if m_ni:
+        network_instance = m_ni.group(1)
+    elif name and (name.lower().startswith("bd-") or name.lower().startswith("bd-bd-")):
+        network_instance = name
+
+    cleared: str | None = None
+    if re.search(r"\b(?:active|uncleared|open)\s+alarms?\b", ql):
+        cleared = "false"
+    elif re.search(r"\b(?:cleared|all)\s+alarms?\b", ql):
+        cleared = None
+    elif "alarm" in ql and "cleared" in ql:
+        cleared = "true" if "not cleared" not in ql and "uncleared" not in ql else "false"
+
+    mac_address = parse_mac_address(q)
+    prefix_info = parse_ip_prefix(q)
+    prefix = prefix_info[0] if prefix_info else None
+
+    return QueryFilters(
+        name=name,
+        pool=pool,
+        node=node,
+        network_instance=network_instance,
+        mac_address=mac_address,
+        prefix=prefix,
+        cleared=cleared,
+    )
 
 
 def allocation_key_for_name(name: str) -> str:
@@ -100,6 +296,53 @@ def build_view_eql(view: "EQLView", filters: QueryFilters | dict[str, str] | Non
             clauses.append(f'key = "{allocation_key_for_name(filters.name)}"')
         if filters.pool:
             clauses.append(f'.namespace.allocations.v1.template.name = "{filters.pool}"')
+    elif view.key.startswith("srl_evpn_"):
+        if filters.node:
+            clauses.append(f'.namespace.node.name = "{filters.node}"')
+        if filters.network_instance:
+            clauses.append(f'.namespace.node.srl.network-instance.name = "{filters.network_instance}"')
+        if filters.prefix and "ip_prefix" in view.key:
+            clauses.append(f'ipv4-prefix = "{filters.prefix}"')
+    elif view.key in ("srl_route_table_ipv4", "srl_route_table_ipv6", "srl_route_table"):
+        if filters.node:
+            clauses.append(f'.namespace.node.name = "{filters.node}"')
+        if filters.network_instance:
+            clauses.append(f'.namespace.node.srl.network-instance.name = "{filters.network_instance}"')
+        elif filters.name and is_router_name(filters.name):
+            clauses.append(f'.namespace.node.srl.network-instance.name = "{filters.name}"')
+        if filters.prefix:
+            if view.key == "srl_route_table_ipv6":
+                clauses.append(f'prefix = "{filters.prefix}"')
+            else:
+                clauses.append(f'ipv4-prefix = "{filters.prefix}"')
+    elif view.key in ("sros_router_evpn_ip_prefix_routes", "sros_evpn_ip_prefix_routes", "sros_evpn_mac_routes"):
+        if filters.node:
+            clauses.append(f'.namespace.node.name = "{filters.node}"')
+        if filters.network_instance:
+            clauses.append(f'service-name = "{filters.network_instance}"')
+        if filters.prefix:
+            clauses.append(f'ipv4-prefix = "{filters.prefix}"')
+        if filters.mac_address:
+            clauses.append(f'address = "{filters.mac_address}"')
+    elif view.key in ("sros_base_route_table_ipv4",):
+        if filters.node:
+            clauses.append(f'.namespace.node.name = "{filters.node}"')
+        if filters.prefix:
+            clauses.append(f'ipv4-prefix = "{filters.prefix}"')
+    elif view.key == "mac_table":
+        if filters.node:
+            clauses.append(f'.namespace.node.name = "{filters.node}"')
+        if filters.network_instance:
+            clauses.append(f'.namespace.node.srl.network-instance.name = "{filters.network_instance}"')
+        elif filters.name and is_bridge_name(filters.name):
+            clauses.append(f'.namespace.node.srl.network-instance.name = "{filters.name}"')
+        if filters.mac_address:
+            clauses.append(f'address = "{filters.mac_address}"')
+    elif view.key in ("alarms_active", "alarms_all"):
+        if filters.name:
+            clauses.append(f'name = "{filters.name}"')
+        if filters.cleared in ("true", "false"):
+            clauses.append(f'cleared = "{filters.cleared}"')
     else:
         if filters.name:
             field = getattr(view, "name_filter_field", "name") or "name"
@@ -116,13 +359,65 @@ def is_allocations_query(query: str) -> bool:
     q = (query or "").lower()
     if ".namespace.allocations" in q:
         return True
-    if any(t in q for t in ("allocated resource", "allocated resources", "resource allocation", "resource allocations")):
+    if allocation_pool_in_query(query):
+        return True
+    if any(t in q for t in (
+        "allocated resource",
+        "allocated resources",
+        "resource allocation",
+        "resource allocations",
+        "resources consumed",
+        "resource consumed",
+        "consumed so far",
+        "consumed resources",
+    )):
         return True
     if "allocation" in q or "allocations" in q:
-        # avoid matching unrelated "allocation pool" CR list when asking for evi/vni only
-        if re.search(r"\b(evi|vni)\b", q) and "allocat" not in q.replace("allocation", ""):
-            pass
-        if re.search(r"\b(evi|vni)\b", q) and not re.search(r"\ballocat", q):
-            return False
+        return True
+    if "consumed" in q and "resource" in q:
         return True
     return False
+
+
+def allocation_pool_from_query(query: str) -> str | None:
+    """Map follow-up text (asn, filter to evi, evi-pool) to a pool template name."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    ql = q.lower()
+    filters = parse_query_filters(q)
+    if filters.pool:
+        return filters.pool
+    m = re.search(
+        r"\b(?:filter(?:\s+(?:to|by|for))?|just|only|show)?\s*"
+        r"(asn|evi|vni|ip)(?:\s+pool)?\b",
+        ql,
+    )
+    if m:
+        return ALLOCATION_POOL_SHORTCUTS.get(m.group(1))
+    if ql in ALLOCATION_POOL_SHORTCUTS:
+        return ALLOCATION_POOL_SHORTCUTS[ql]
+    if ql.endswith("-pool") and ql in _KNOWN_POOLS:
+        return ql
+    m2 = _ALLOCATION_POOL_RE.search(q)
+    return m2.group(1) if m2 else None
+
+
+def allocation_context_in_text(text: str) -> bool:
+    blob = (text or "").lower()
+    return any(
+        token in blob
+        for token in (
+            "resource allocations",
+            "resource allocation",
+            "allocated resource",
+            "resources consumed",
+            "consumed so far",
+            "query_eda_view",
+            'view": "allocations"',
+            "asn-pool",
+            "evi-pool",
+            "vni-pool",
+            ".namespace.allocations",
+        )
+    )

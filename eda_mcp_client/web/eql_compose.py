@@ -35,18 +35,47 @@ SERVICE_SPECS: dict[str, dict] = {
 
 # Natural-language tokens that map to composable fields
 FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
-    "evi": re.compile(r"\bevi\b", re.I),
+    "evi": re.compile(r"\b(?:evi|esi)\b", re.I),
     "vni": re.compile(r"\bvni\b", re.I),
 }
+
+_FIELD_TITLE_RE = re.compile(
+    r"\b(?:bridge\s+domain\s+state\s+)?evi\b|\brouter\s+state\s+vni\b|\bevi\b.*\bvni\b|\bvni\b.*\bevi\b",
+    re.I,
+)
 
 COMPOSED_VIEWS: dict[str, "EQLView"] = {}
 
 
 def parse_requested_fields(query: str) -> list[str]:
     """Extract composable field keys mentioned in the query, in canonical order."""
-    q = query or ""
-    order = ("evi", "vni")  # extend here for future fields
-    return [f for f in order if f in FIELD_PATTERNS and FIELD_PATTERNS[f].search(q)]
+    return fields_from_text(query or "")
+
+
+def fields_from_text(text: str) -> list[str]:
+    """Extract composable field keys (evi, vni) from arbitrary chat text."""
+    q = text or ""
+    order = ("evi", "vni")
+    found = [f for f in order if f in FIELD_PATTERNS and FIELD_PATTERNS[f].search(q)]
+    if len(found) >= 2:
+        return found
+    # Titles like **Bridge Domain State EVI** or table headers | EVI |
+    if re.search(r"\bevi\b", q, re.I):
+        if "evi" not in found:
+            found.append("evi")
+    if re.search(r"\bvni\b", q, re.I):
+        if "vni" not in found:
+            found.append("vni")
+    # "esi and vni" in one user turn
+    if re.search(r"\besi\b", q, re.I) and re.search(r"\bvni\b", q, re.I) and "evi" not in found:
+        found.insert(0, "evi")
+    return [f for f in order if f in found]
+
+
+def fields_from_conversation(messages: list[dict] | None) -> list[str]:
+    """Collect composable fields mentioned across the whole chat thread."""
+    text = " ".join((m.get("content") or "") for m in (messages or []))
+    return fields_from_text(text)
 
 
 def _has_bridge_domain(q: str) -> bool:

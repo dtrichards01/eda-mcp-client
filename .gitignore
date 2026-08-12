@@ -12,3 +12,15 @@ wheels/
 # Secrets and local config
 .env
 .pytest_cache/
+
+# Local TLS (lab)
+cert.pem
+key.pem
+data/nokia-docs/cache/
+
+# Runtime durable stores (ship seeds under eda_mcp_client/data/)
+/data/
+eda_mcp_client/web/nohup.out
+*.bak
+tmp_*.py
+-q/

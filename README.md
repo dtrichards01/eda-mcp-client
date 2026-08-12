@@ -126,6 +126,35 @@ uv run eda-mcp-web
 
 Open **http://127.0.0.1:8080** in your browser. The UI lists tools, resources, and prompts, and runs MCP calls using credentials from `.env` (with auto-refresh).
 
+
+### HTTPS for the web UI
+
+**Option A — TLS in the app (simple lab)**
+
+Generate a cert (example with OpenSSL):
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 \
+  -subj "/CN=127.0.0.1"
+```
+
+In `.env`:
+
+```bash
+EDA_MCP_WEB_PORT=8443
+EDA_MCP_WEB_SSL_CERT=/path/to/cert.pem
+EDA_MCP_WEB_SSL_KEY=/path/to/key.pem
+EDA_WEB_REDIRECT_URI=https://127.0.0.1:8443/api/auth/callback
+```
+
+Add the same redirect URI in Keycloak for the `eda-mcp` client, then restart `./start-web.sh`.
+
+Open **https://127.0.0.1:8443** (accept the self-signed warning in the browser, or use [mkcert](https://github.com/FiloSottile/mkcert) for a trusted local cert).
+
+**Option B — reverse proxy (recommended for production)**
+
+Run the app on HTTP locally (`127.0.0.1:8080`) and terminate TLS with **nginx**, **Caddy**, or your ingress. Set `EDA_WEB_REDIRECT_URI` to the public `https://` URL users hit.
+
 ### Web human login (Keycloak)
 
 By default the web UI uses the **service account** credentials from `.env` (`EDA_MCP_USER` / `EDA_MCP_PASS` or `EDA_TOKEN`). Every browser session shares the same EDA identity and RBAC.
@@ -207,15 +236,17 @@ uv run eda-mcp get-transaction 4035
 | `CHAT_AGENT_MODE` | Behavior |
 |-------------------|----------|
 | `prefetch` (default) | Deterministic routing for lists, EQL, docs — fast, works with small Ollama models |
-| `full` | No prefetch; LLM must call tools and iterate (use with `qwen2.5`, `llama3.1`, or OpenAI) |
+| `full` | No prefetch; LLM must call tools and iterate (use with `qwen3`, `qwen2.5`, or OpenAI) |
 
 ```bash
 CHAT_AGENT_MODE=full
-CHAT_MODEL=qwen2.5:7b
+CHAT_MODEL=qwen3:8b
+ollama pull qwen3:8b   # first-time download (~5.2 GB)
 ```
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md) — system design, MCP tools, chat flows, API endpoints, configuration
+- [Technical note](docs/TECH_NOTE.md) — how the client works today: tools, LLM, chat routing, tuning
 - [Testing](docs/TESTING.md) — test suite guide, patterns, and how to run tests
 
 ## Template field-level RBAC
@@ -232,3 +263,8 @@ Policy file shape (ield_policies.yaml):
 
 Enforced server-side on preview, dry-run, confirm (via dry-run args), and chat create_vnet_template.
 
+
+
+## Alarm monitor
+
+See [docs/ALARM_MONITOR.md](docs/ALARM_MONITOR.md) for alarm-triggered diagnostic workflows and the `eda-alarm-monitor` scheduler.

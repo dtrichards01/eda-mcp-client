@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import HTTPException, Request, Response
 
+from eda_mcp_client.web.auth_errors import is_session_expired, session_expired_detail
 from eda_mcp_client.auth import (
     EdaAuthConfig,
     TokenBundle,
@@ -26,7 +27,7 @@ from eda_mcp_client.auth import (
 )
 
 SESSION_COOKIE = "eda_session"
-STATE_TTL_SECONDS = 600
+STATE_TTL_SECONDS = 1800
 SESSION_TTL_SECONDS = 86400 * 7
 
 
@@ -114,15 +115,21 @@ def _session_to_provider(config: EdaAuthConfig, session: UserSession) -> TokenPr
 async def _refresh_session(config: EdaAuthConfig, session: UserSession) -> UserSession:
     if not session.refresh_token:
         return session
-    bundle = await _request_token(
-        config,
-        {
-            "client_id": _web_client_id(),
-            "client_secret": _web_client_secret() or "",
-            "grant_type": "refresh_token",
-            "refresh_token": session.refresh_token,
-        },
-    )
+    try:
+        bundle = await _request_token(
+            config,
+            {
+                "client_id": _web_client_id(),
+                "client_secret": _web_client_secret() or "",
+                "grant_type": "refresh_token",
+                "refresh_token": session.refresh_token,
+            },
+        )
+    except Exception as exc:
+        if is_session_expired(exc):
+            _sessions.pop(session.session_id, None)
+            raise HTTPException(status_code=401, detail=session_expired_detail(exc)) from exc
+        raise
     username, email, groups = _user_from_token(bundle.access_token)
     session.access_token = bundle.access_token
     session.refresh_token = bundle.refresh_token or session.refresh_token
@@ -160,9 +167,17 @@ async def resolve_token_provider(request: Request | None = None) -> TokenProvide
         config = load_auth_config()
         provider = _session_to_provider(config, session)
         bundle = provider._bundle
-        if bundle and bundle.expires_at and time.time() >= bundle.expires_at - config.refresh_buffer_seconds:
-            session = await _refresh_session(config, session)
-            provider = _session_to_provider(config, session)
+        try:
+            if bundle and bundle.expires_at and time.time() >= bundle.expires_at - config.refresh_buffer_seconds:
+                session = await _refresh_session(config, session)
+                provider = _session_to_provider(config, session)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if is_session_expired(exc):
+                _sessions.pop(session.session_id, None)
+                raise HTTPException(status_code=401, detail=session_expired_detail(exc)) from exc
+            raise
         session.last_seen = time.time()
         return provider
     from eda_mcp_client.auth import get_shared_token_provider
@@ -209,7 +224,7 @@ def build_authorize_url(config: EdaAuthConfig) -> str:
 
 async def exchange_code(config: EdaAuthConfig, code: str, state: str) -> UserSession:
     _cleanup()
-    issued = _oauth_states.pop(state, None)
+    issued = _oauth_states.get(state)
     if issued is None or time.time() - issued > STATE_TTL_SECONDS:
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
     data = {
@@ -219,7 +234,19 @@ async def exchange_code(config: EdaAuthConfig, code: str, state: str) -> UserSes
         "code": code,
         "redirect_uri": _redirect_uri(),
     }
-    bundle = await _request_token(config, data)
+    try:
+        bundle = await _request_token(config, data)
+    except httpx.HTTPStatusError as exc:
+        body = {}
+        try:
+            body = exc.response.json()
+        except Exception:
+            body = {}
+        err = str(body.get("error_description") or body.get("error") or exc.response.text or "token exchange failed")
+        if exc.response.status_code in {400, 401, 403}:
+            raise HTTPException(status_code=401, detail=f"OAuth token exchange failed: {err}") from exc
+        raise
+    _oauth_states.pop(state, None)
     username, email, groups = _user_from_token(bundle.access_token)
     session = UserSession(
         session_id=uuid.uuid4().hex,
@@ -237,17 +264,29 @@ async def exchange_code(config: EdaAuthConfig, code: str, state: str) -> UserSes
 async def login_with_password(config: EdaAuthConfig, username: str, password: str) -> UserSession:
     if not _web_client_secret():
         raise HTTPException(status_code=503, detail="EDA_WEB_CLIENT_SECRET not configured")
-    bundle = await _request_token(
-        config,
-        {
-            "client_id": _web_client_id(),
-            "client_secret": _web_client_secret() or "",
-            "grant_type": "password",
-            "scope": "openid profile email",
-            "username": username,
-            "password": password,
-        },
-    )
+    try:
+        bundle = await _request_token(
+            config,
+            {
+                "client_id": _web_client_id(),
+                "client_secret": _web_client_secret() or "",
+                "grant_type": "password",
+                "scope": "openid profile email",
+                "username": username,
+                "password": password,
+            },
+        )
+    except httpx.HTTPStatusError as exc:
+        # Make bad credentials/client config actionable in the UI instead of 500.
+        if exc.response.status_code in {400, 401, 403}:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Password login failed. Verify username/password and ensure "
+                    "Keycloak client direct access grants are enabled."
+                ),
+            ) from exc
+        raise
     uname, email, groups = _user_from_token(bundle.access_token)
     session = UserSession(
         session_id=uuid.uuid4().hex,

@@ -49,10 +49,13 @@ from eda_mcp_client.web.prompt_tools import (
     plan_prompt_prefetch,
     plan_vnet_template_prefetch,
 )
+from eda_mcp_client.web.intent_router import route_query
 from eda_mcp_client.web.query_resolver import (
+    is_affirmative_web_search_followup,
     is_eda_query,
     is_intentional_workflow_query,
     is_transaction_validation_error,
+    plan_web_search_followup,
     resolve_prefetch_calls,
     should_route_general_chat,
     WORKFLOW_WRITE_TOOLS,
@@ -88,7 +91,7 @@ class ChatConfig:
         if provider == "ollama":
             api_key = os.getenv("CHAT_API_KEY", "ollama")
             api_base = os.getenv("CHAT_API_BASE", "http://127.0.0.1:11434/v1")
-            model = os.getenv("CHAT_MODEL", "llama3.2")
+            model = os.getenv("CHAT_MODEL", "qwen3:8b")
         else:
             api_key = (os.getenv("CHAT_API_KEY") or "").strip()
             if not api_key:
@@ -138,12 +141,17 @@ TOOL ROUTING GUIDE (pick the best match):
 | Transaction list (full log) | list_eda_transactions | limit optional — NOT get-transactions MCP tool |
 | One transaction detail | get_eda_transaction_detail | transaction_id |
 | Namespaces | list-eda-resources or run-eql | kind namespace / EQL on namespaces |
-| Alarms | run-eql or list-eda-resources | kind alarm |
+| Alarms (operational state) | **query_eda_view** | view `alarms_active` — `.namespace.alarms.v1.alarm` |
+| MAC address table | **query_eda_view** | view `mac_table` — `.namespace.node.srl.network-instance.bridge-table.mac-table.mac` |
+| EVPN routes (types 1–5) | **query_eda_view** | `srl_evpn_rt1_ead` … `srl_evpn_rt5_ip_prefix` — `.namespace.node.srl.network-instance.bgp-rib.evpn.*` |
+| Underlay routes | **query_eda_view** | `srl_route_table` — `.namespace.node.srl.route-table` |
+| SROS EVPN mac / ip-prefix | **query_eda_view** | `sros_evpn_mac_routes`, `sros_evpn_ip_prefix_routes` |
 | Workflow definitions (prompts + templates) | **list_eda_workflow_catalog** | |
 | Workflow runs (executed) | list_eda_workflow_runs | |
 | Workflow definitions | **start_workflow**, list_eda_workflow_catalog | name + input CR arguments |
 | MCP prompts (deploy-fabric, etc.) | **list_eda_prompts**, **run_eda_prompt** | name + arguments |
 | Config deviations | list-deviations | |
+| SR Linux / SR OS guides (26.7) | **read_nokia_docs** / **search_nokia_docs** | services, routing, QoS, MPLS, VPN |
 | EDA docs (how-to, EQL, concepts) | **read_eda_docs** | topics: eql, resources, user-guide — docs.eda.dev/26.4 |
 | CRD schema / field definitions | **lookup_eda_crd** | resource_type — crd.eda.dev |
 | External docs / errors | web_search, fetch_url | |
@@ -151,19 +159,32 @@ TOOL ROUTING GUIDE (pick the best match):
 If a tool fails or returns empty, try an alternative (e.g. list-eda-resources ↔ run-eql).
 Summarize large results for the user; do not dump raw JSON in the final answer.
 
+STATE DATA RULE (critical):
+- NEVER suggest CLI commands (show mac address-table, sr_cli, edactl, grep) when EQL/MCP can answer.
+- Operational state lives in EQL node tables (`.namespace.node.srl.*`) and alarm tables (`.namespace.alarms.v1.alarm`).
+- Use **query_eda_view** or **run_eda_eql** — then present the tool result table. CLI is last resort only.
+
 FINAL ANSWER FORMAT:
 - Write in plain English with markdown tables for lists (| col | col |).
 - Never respond with a raw JSON object or array as the final answer.
-- Use tables for nodes, transactions, alarms, and query results."""
+- Use tables for nodes, transactions, alarms, MAC entries, and query results."""
 
 
 
 GENERAL_SYSTEM_PROMPT = """You are a helpful assistant in the Nokia EDA chat UI.
 Answer general questions directly in plain English (time, greetings, sports, news, programming, etc.).
-Use web_search for current events or facts you do not know; use fetch_url only on URLs returned by web_search.
+Use web_search only for current events or external facts you do not know (not for questions about this chat UI or its model); use fetch_url only on URLs returned by web_search.
+Never mention knowledge cutoffs, training dates, or "I only know until …" disclaimers.
+When web search results are provided in the conversation, answer ONLY from those results.
 Never guess documentation URLs (do not invent github.com/Nokia paths).
 Do not call EDA MCP tools or trans-post-transaction for general knowledge.
 For EDA cluster operations (fabrics, vnets, workflows, resources), tell the user to ask using EDA commands like `show vnets` or `run create-fabric ...`."""
+
+WEB_SEARCH_ANSWER_INSTRUCTION = (
+    "Answer from the web search results above only. "
+    "Do not mention knowledge cutoffs, training data dates, or model limitations. "
+    "Do not call fetch_url or web_search again."
+)
 
 EVAL_AFTER_TOOLS = (
     "[Agent step — interpret tool results above. "
@@ -179,6 +200,11 @@ def infer_tool_hints(query: str) -> list[str]:
 
     q = query.lower()
     hints: list[str] = []
+    from eda_mcp_client.web.nokia_docs import is_nokia_docs_query, search_nokia_docs
+    if is_nokia_docs_query(query):
+        hits = search_nokia_docs(query, limit=2)
+        if hits:
+            hints.append("→ search_nokia_docs / read_nokia_docs — " + ", ".join(h.get("title", "") for h in hits[:2]))
     if is_knowledge_query(query):
         topic = match_docs_topic(query)
         if topic:
@@ -211,8 +237,13 @@ def infer_tool_hints(query: str) -> list[str]:
         hints.append("→ list_eda_transactions or get_eda_transaction_detail — not get-transactions")
     if "namespace" in q and not cr:
         hints.append('→ list_eda_resources(resource_type="namespace")')
-    if any(w in q for w in ("alarm", "alarms")) and not cr:
-        hints.append('→ list_eda_resources(resource_type="alarm") or eql on alarms')
+    from eda_mcp_client.web.eql_path_registry import registry_hints
+
+    reg_hints = registry_hints(query)
+    if reg_hints:
+        hints.extend(reg_hints)
+    elif any(w in q for w in ("alarm", "alarms")) and not cr:
+        hints.append('→ query_eda_view(view="alarms_active") — .namespace.alarms.v1.alarm')
     if any(w in q for w in ("workflow", "workflows")):
         hints.append("→ list_eda_workflow_catalog or list workflow definitions / list workflow runs")
     if any(w in q for w in ("prompt", "prompts")):
@@ -321,6 +352,18 @@ LOCAL_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_nokia_docs",
+            "description": "Fetch Nokia SR Linux or SR OS 26.7 guide chapter (services, routing, QoS, MPLS, VPN).",
+            "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]},
+        },
+    },
+    {"type": "function", "function": {
+            "name": "search_nokia_docs",
+            "description": "Search Nokia SR Linux/SR OS 26.7 ingested guide catalog.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "platform": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]},
+        },
+    },
+    {"type": "function", "function": {
             "name": "lookup_eda_crd",
             "description": (
                 "Look up EDA Custom Resource Definition fields (SPEC/STATUS) from crd.eda.dev. "
@@ -625,6 +668,68 @@ LOCAL_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "list_alarm_workflow_mappings",
+            "description": (
+                "List configured alarm-to-workflow mapping rules. "
+                "Shows regex patterns, target diagnostic workflow, and severity filters."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "trigger_workflow_for_alarm",
+            "description": (
+                "Match an active alarm to a diagnostic workflow and start it. "
+                "Provide alarm_id or alarm payload. Optionally override workflow name."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "alarm_id": {"type": "string", "description": "Alarm name/id from alarms_active view"},
+                    "alarm": {"type": "object", "description": "Alarm payload (name, severity, resource, namespace)"},
+                    "workflow": {"type": "string", "description": "Override mapped workflow (ping, routetrace, ...)"},
+                    "dry_run": {"type": "boolean", "default": True},
+                    "cooldown_seconds": {"type": "integer", "description": "Skip if same alarm+workflow triggered within N seconds"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_diagnostic_workflow",
+            "description": (
+                "Start a diagnostic WorkflowDefinition by key: ping, routetrace, checkinterfaces, "
+                "checkdefaultbgppeers, techsupport, islping, edgeping, systemping, routelookup, attachmentlookup."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "workflow": {"type": "string", "description": "Diagnostic workflow key or kind alias"},
+                    "arguments": {"type": "object", "additionalProperties": True, "description": "node, namespace, fabric, prefix, ..."},
+                    "dry_run": {"type": "boolean", "default": True},
+                },
+                "required": ["workflow"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_diagnostic_workflows",
+            "description": (
+                "Catalog of supported diagnostic workflows with required inputs and resolved WorkflowDefinition names."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+
 ]
 
 WEB_TOOLS: list[dict[str, Any]] = [
@@ -714,12 +819,61 @@ def build_tool_catalog(mcp_tools: list[dict[str, Any]], *, enable_web: bool) -> 
         catalog.extend(WEB_TOOLS)
     return catalog
 
+def mcp_tool_dicts_from_session_tools(tools_raw: list[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": t.name,
+            "title": t.title,
+            "description": t.description,
+            "inputSchema": t.inputSchema,
+        }
+        for t in tools_raw
+    ]
+
+
+async def load_mcp_tool_dicts(client: EdaMcpClient) -> list[dict[str, Any]]:
+    from eda_mcp_client.web.session import list_mcp_tools
+
+    tools_raw = await list_mcp_tools(client)
+    return mcp_tool_dicts_from_session_tools(tools_raw)
+
+
+async def resolve_mcp_tools_for_chat(
+    mcp_tools: list[dict[str, Any]],
+    with_mcp: Any,
+) -> list[dict[str, Any]]:
+    """Load MCP tool metadata only when the agent/workflow loop needs it (skip for prefetch-only)."""
+    if mcp_tools:
+        return mcp_tools
+    loaded: list[dict[str, Any]] = []
+
+    async def _load(client: EdaMcpClient | None):
+        if client is None:
+            raise RuntimeError("MCP client required to load tools")
+        loaded.extend(await load_mcp_tool_dicts(client))
+
+    await with_mcp(_load)
+    return loaded
+
+
+
+def _web_http_timeout() -> httpx.Timeout:
+    read_s = float(os.getenv("CHAT_WEB_TIMEOUT", "8"))
+    return httpx.Timeout(connect=3.0, read=read_s, write=5.0, pool=5.0)
+
+
+def _web_html_fallback_enabled() -> bool:
+    return os.getenv("CHAT_WEB_HTML_FALLBACK", "true").lower() in ("1", "true", "yes")
+
 
 async def web_search(query: str, *, verify_ssl: bool = True) -> str:
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, verify=verify_ssl) as client:
+    headers = {"User-Agent": "eda-mcp-client/0.1"}
+    timeout = _web_http_timeout()
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=verify_ssl) as client:
         r = await client.get(
             "https://api.duckduckgo.com/",
             params={"q": query, "format": "json", "no_redirect": 1, "no_html": 1},
+            headers=headers,
         )
         r.raise_for_status()
         data = r.json()
@@ -728,22 +882,28 @@ async def web_search(query: str, *, verify_ssl: bool = True) -> str:
             parts.append(data["AbstractText"])
             if data.get("AbstractURL"):
                 parts.append(f"Source: {data['AbstractURL']}")
-        for topic in data.get("RelatedTopics", [])[:8]:
+        for topic in data.get("RelatedTopics", [])[:6]:
             if isinstance(topic, dict) and topic.get("Text"):
                 parts.append(topic["Text"])
             elif isinstance(topic, dict):
-                for sub in topic.get("Topics", [])[:3]:
+                for sub in topic.get("Topics", [])[:2]:
                     if sub.get("Text"):
                         parts.append(sub["Text"])
         if parts:
             return "\n".join(parts)
-        html_r = await client.get(
-            "https://html.duckduckgo.com/html/",
-            params={"q": query},
-            headers={"User-Agent": "eda-mcp-client/0.1"},
-        )
+        if not _web_html_fallback_enabled():
+            return "No web results found."
+        try:
+            html_r = await client.get(
+                "https://html.duckduckgo.com/html/",
+                params={"q": query},
+                headers=headers,
+            )
+            html_r.raise_for_status()
+        except httpx.TimeoutException:
+            return "No web results found (search timed out)."
         snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</', html_r.text, flags=re.S)
-        cleaned = [re.sub(r"<[^>]+>", "", s).strip() for s in snippets[:5]]
+        cleaned = [re.sub(r"<[^>]+>", "", s).strip() for s in snippets[:4]]
         cleaned = [c for c in cleaned if c]
         return "\n".join(cleaned) if cleaned else "No web results found."
 
@@ -758,7 +918,13 @@ def _strip_html(html: str) -> str:
 async def fetch_url(url: str, *, verify_ssl: bool = True) -> str:
     if not url.startswith(("http://", "https://")):
         raise ValueError("URL must start with http:// or https://")
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, verify=verify_ssl) as client:
+    fetch_timeout = httpx.Timeout(
+        connect=3.0,
+        read=float(os.getenv("CHAT_FETCH_TIMEOUT", "10")),
+        write=5.0,
+        pool=5.0,
+    )
+    async with httpx.AsyncClient(timeout=fetch_timeout, follow_redirects=True, verify=verify_ssl) as client:
         r = await client.get(url, headers={"User-Agent": "eda-mcp-client/0.1"})
         r.raise_for_status()
         ctype = r.headers.get("content-type", "")
@@ -852,7 +1018,47 @@ async def execute_tool(
     if name == "query_eda_view":
         if client is None:
             raise RuntimeError("MCP client required for query_eda_view")
-        view = resolve_view(str(arguments.get("view") or ""))
+        view_key = str(arguments.get("view") or "")
+        if view_key == "services_overview":
+            from eda_mcp_client.web.services_overview import (
+                ServicesOverviewFilters,
+                fetch_services_overview,
+            )
+
+            async def _mcp_call(tool: str, args: dict[str, Any]) -> Any:
+                r = await client.call_tool(tool, args)
+                return _tool_result_payload(r)
+
+            filters = ServicesOverviewFilters.from_dict(arguments.get("filters"))
+            return await fetch_services_overview(_mcp_call, filters)
+        if view_key == "fabrics_overview":
+            from eda_mcp_client.web.fabrics_overview import (
+                FabricsOverviewFilters,
+                fetch_fabrics_overview,
+            )
+
+            async def _mcp_call_fab(tool: str, args: dict[str, Any]) -> Any:
+                r = await client.call_tool(tool, args)
+                return _tool_result_payload(r)
+
+            fab_filters = FabricsOverviewFilters.from_dict(arguments.get("filters"))
+            return await fetch_fabrics_overview(_mcp_call_fab, fab_filters)
+
+        if view_key == "interconnects_overview":
+            from eda_mcp_client.web.interconnects_overview import (
+                InterconnectsOverviewFilters,
+                fetch_interconnects_overview,
+            )
+
+            async def _mcp_call_ic(tool: str, args: dict[str, Any]) -> Any:
+                r = await client.call_tool(tool, args)
+                return _tool_result_payload(r)
+
+            ic_filters = InterconnectsOverviewFilters.from_dict(arguments.get("filters"))
+            return await fetch_interconnects_overview(_mcp_call_ic, ic_filters)
+
+
+        view = resolve_view(view_key)
         if not view:
             raise ValueError(f"Unknown view: {arguments.get('view')!r}. Use one of: {view_keys()}")
         filters = QueryFilters.from_dict(arguments.get("filters"))
@@ -863,6 +1069,25 @@ async def execute_tool(
         payload["columns"] = view.column_spec()
         payload["eql"] = eql
         payload["filters"] = filters.to_dict()
+        data = (payload.get("structuredContent") or {}).get("data") or []
+        fallbacks = list(arguments.get("_fallback_views") or [])
+        if not data and fallbacks:
+            for fb_key in fallbacks:
+                fb_view = resolve_view(str(fb_key))
+                if not fb_view:
+                    continue
+                fb_eql = build_view_eql(fb_view, filters)
+                fb_result = await client.call_tool("eql", {"eql": fb_eql})
+                fb_payload = _tool_result_payload(fb_result)
+                fb_data = (fb_payload.get("structuredContent") or {}).get("data") or []
+                if fb_data:
+                    fb_payload["view"] = fb_view.key
+                    fb_payload["columns"] = fb_view.column_spec()
+                    fb_payload["eql"] = fb_eql
+                    fb_payload["filters"] = filters.to_dict()
+                    fb_payload["_fallback_view"] = fb_key
+                    fb_payload["_primary_view"] = view.key
+                    return fb_payload
         return payload
 
     if name == "run_eda_eql":
@@ -1030,6 +1255,75 @@ async def execute_tool(
         payload["text"] = text[:12000]
         return payload
 
+    if name == "read_nokia_docs":
+        from eda_mcp_client.web.nokia_docs import read_nokia_docs
+        topic = str(arguments.get("topic") or "").strip()
+        payload = await read_nokia_docs(topic, verify_ssl=verify_ssl)
+        payload["text"] = (payload.get("markdown") or "")[:12000]
+        return payload
+    if name == "search_nokia_docs":
+        from eda_mcp_client.web.nokia_docs import search_nokia_docs
+        q = str(arguments.get("query") or "").strip()
+        hits = search_nokia_docs(q, limit=int(arguments.get("limit") or 6), platform=arguments.get("platform"))
+        return {"query": q, "count": len(hits), "results": hits}
+
+    if name == "list_alarm_workflow_mappings":
+        from eda_mcp_client.alarm_monitor.tools import tool_list_alarm_workflow_mappings
+
+        payload = await tool_list_alarm_workflow_mappings()
+        return {"structuredContent": payload, "display": payload.get("display")}
+
+    if name == "list_diagnostic_workflows":
+        from eda_mcp_client.alarm_monitor.tools import tool_list_diagnostic_workflows
+
+        async def _exec_list(c, tool_name: str, tool_args: dict[str, Any]):
+            return await execute_tool(c, tool_name, tool_args, verify_ssl=verify_ssl)
+
+        payload = await tool_list_diagnostic_workflows(_exec_list, client)
+        return {"structuredContent": payload, "display": payload.get("display")}
+
+    if name == "run_diagnostic_workflow":
+        from eda_mcp_client.alarm_monitor.tools import tool_run_diagnostic_workflow
+
+        async def _exec(c, tool_name: str, tool_args: dict[str, Any]):
+            return await execute_tool(c, tool_name, tool_args, verify_ssl=verify_ssl)
+
+        wf = str(arguments.get("workflow") or "").strip()
+        if not wf:
+            raise ValueError("workflow is required for run_diagnostic_workflow")
+        dry_run = arguments.get("dry_run", True)
+        if isinstance(dry_run, str):
+            dry_run = dry_run.lower() not in ("false", "0", "no")
+        payload = await tool_run_diagnostic_workflow(
+            _exec,
+            client,
+            workflow=wf,
+            arguments=arguments.get("arguments") or {},
+            dry_run=bool(dry_run),
+        )
+        return {"structuredContent": payload}
+
+    if name == "trigger_workflow_for_alarm":
+        from eda_mcp_client.alarm_monitor.tools import tool_trigger_workflow_for_alarm
+
+        async def _exec_alarm(c, tool_name: str, tool_args: dict[str, Any]):
+            return await execute_tool(c, tool_name, tool_args, verify_ssl=verify_ssl)
+
+        dry_run = arguments.get("dry_run", True)
+        if isinstance(dry_run, str):
+            dry_run = dry_run.lower() not in ("false", "0", "no")
+        cooldown = int(arguments.get("cooldown_seconds") or 0)
+        payload = await tool_trigger_workflow_for_alarm(
+            _exec_alarm,
+            client,
+            alarm_id=arguments.get("alarm_id"),
+            alarm=arguments.get("alarm") if isinstance(arguments.get("alarm"), dict) else None,
+            workflow=arguments.get("workflow"),
+            dry_run=bool(dry_run),
+            cooldown_seconds=cooldown,
+        )
+        return {"structuredContent": payload}
+
     if name == "lookup_eda_crd":
         cr = resolve_cr(str(arguments.get("resource_type") or ""))
         if not cr:
@@ -1074,14 +1368,14 @@ def format_error(exc: BaseException) -> str:
     if isinstance(exc, BaseExceptionGroup):
         parts = [format_error(sub) for sub in exc.exceptions]
         return "; ".join(p for p in parts if p)
+    from eda_mcp_client.web.auth_errors import is_keycloak_token_error, session_expired_detail
+
+    if is_keycloak_token_error(exc):
+        return session_expired_detail(exc)
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
         url = str(exc.request.url)
         if "keycloak" in url or "openid-connect/token" in url:
-            return (
-                "EDA cluster authentication expired (401 Unauthorized from Keycloak). "
-                "Reconnect: set EDA_MCP_USER/EDA_MCP_PASS (or refresh EDA_TOKEN) in .env "
-                "and restart eda-mcp-web."
-            )
+            return session_expired_detail(exc)
     if isinstance(exc, ValueError) and "EDA" in str(exc):
         return str(exc)
     cause = exc.__cause__ or exc.__context__
@@ -1127,6 +1421,11 @@ async def chat_completion(
         "tools": tools,
         "tool_choice": tool_choice,
     }
+    if os.getenv("CHAT_PROVIDER", "ollama").lower() == "ollama":
+        payload["keep_alive"] = os.getenv("CHAT_KEEP_ALIVE", "30m")
+        max_tokens = os.getenv("CHAT_MAX_TOKENS", "").strip()
+        if max_tokens.isdigit():
+            payload["options"] = {"num_predict": int(max_tokens)}
     headers = _llm_headers(config)
     async with httpx.AsyncClient(timeout=120.0, verify=config.verify_ssl) as http:
         r = await http.post(f"{config.api_base}/chat/completions", json=payload, headers=headers)
@@ -1300,6 +1599,48 @@ async def _fallback_to_general_chat(
 
 
 
+async def _inject_web_search(
+    messages: list[dict[str, Any]],
+    trace: list[dict[str, Any]],
+    query: str,
+    *,
+    verify_ssl: bool,
+) -> bool:
+    """Run web_search and append results to messages. Returns True on success."""
+    try:
+        search_result = await web_search(query, verify_ssl=verify_ssl)
+        trace.append({
+            "name": "web_search",
+            "arguments": {"query": query},
+            "round": 0,
+            "result": search_result,
+        })
+        messages.append({
+            "role": "system",
+            "content": (
+                f"Web search results for: {query}\n"
+                f"{json.dumps(search_result, default=str)[:12000]}\n"
+                f"{WEB_SEARCH_ANSWER_INSTRUCTION}"
+            ),
+        })
+        return True
+    except Exception as exc:  # noqa: BLE001
+        trace.append({
+            "name": "web_search",
+            "arguments": {"query": query},
+            "round": 0,
+            "error": format_error(exc),
+        })
+        return False
+
+
+def _last_user_message(user_messages: list[dict[str, str]]) -> str:
+    for m in reversed(user_messages):
+        if (m.get("role") or "").strip().lower() == "user" and (m.get("content") or "").strip():
+            return m["content"].strip()
+    return ""
+
+
 async def _run_general_chat(
     config: "ChatConfig",
     user_messages: list[dict[str, str]],
@@ -1307,41 +1648,31 @@ async def _run_general_chat(
     force_web_search_query: str | None = None,
 ) -> dict[str, Any]:
     """Answer non-EDA questions with the LLM only (optional web search). No workflow/transaction tools."""
-    general_tools = list(WEB_TOOLS) if config.enable_web else []
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": GENERAL_SYSTEM_PROMPT},
         *user_messages,
     ]
     trace: list[dict[str, Any]] = []
-    if force_web_search_query and config.enable_web:
-        try:
-            search_result = await web_search(force_web_search_query)
-            trace.append({
-                "name": "web_search",
-                "arguments": {"query": force_web_search_query},
-                "round": 0,
-                "result": search_result,
-            })
-            messages.append({
-                "role": "system",
-                "content": (
-                    f"Web search results for: {force_web_search_query}\n"
-                    f"{json.dumps(search_result, default=str)[:12000]}"
-                ),
-            })
-        except Exception as exc:  # noqa: BLE001
-            trace.append({
-                "name": "web_search",
-                "arguments": {"query": force_web_search_query},
-                "round": 0,
-                "error": format_error(exc),
-            })
+    prefetch_query = force_web_search_query
+    if not prefetch_query and config.enable_web:
+        from eda_mcp_client.web.query_resolver import plan_immediate_web_search
+
+        prefetch_query = plan_immediate_web_search(_last_user_message(user_messages))
+    web_search_done = False
+    if prefetch_query and config.enable_web:
+        web_search_done = await _inject_web_search(
+            messages, trace, prefetch_query, verify_ssl=config.verify_ssl
+        )
+    general_tools = list(WEB_TOOLS) if config.enable_web and not web_search_done else []
     reasoning_trace: list[dict[str, Any]] = []
     agent_steps: list[dict[str, Any]] = []
     allowed = frozenset({"web_search", "fetch_url"})
+    max_rounds = 1 if web_search_done else min(2, config.max_tool_rounds)
 
-    for round_idx in range(min(3, config.max_tool_rounds)):
-        data = await chat_completion(config, messages, general_tools, tool_choice="auto")
+    for round_idx in range(max_rounds):
+        tools = [] if web_search_done else general_tools
+        tool_choice = "none" if web_search_done else "auto"
+        data = await chat_completion(config, messages, tools, tool_choice=tool_choice)
         message = (data.get("choices") or [{}])[0].get("message") or {}
         messages.append(message)
         content = (message.get("content") or "").strip()
@@ -1388,13 +1719,18 @@ async def _run_general_chat(
                 result = await execute_tool(None, name, args, verify_ssl=config.verify_ssl)
                 entry["result"] = result
                 entry["display"] = format_tool_display(name, result)
+                if name == "web_search":
+                    web_search_done = True
             except Exception as exc:  # noqa: BLE001
                 entry["error"] = format_error(exc)
             trace.append(entry)
+            tool_content = json.dumps(entry.get("result") or {"error": entry.get("error")}, default=str)[:12000]
+            if name == "web_search" and entry.get("result"):
+                tool_content = f"{tool_content}\n\n{WEB_SEARCH_ANSWER_INSTRUCTION}"
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.get("id"),
-                "content": json.dumps(entry.get("result") or {"error": entry.get("error")}, default=str)[:12000],
+                "content": tool_content,
             })
 
     return {
@@ -1406,6 +1742,155 @@ async def _run_general_chat(
         "agent_steps": agent_steps,
         "formatted_tables": [e["display"] for e in trace if e.get("display")],
         "model": config.model,
+    }
+
+
+
+
+_CHAT_META_RE = re.compile(
+    r"\b(what|which)\b.{0,40}\b(llm|model|ai)\b|\bwhat\s+model\b|\bwhich\s+model\b|"
+    r"\bwho\s+are\s+you\b|\bwhat\s+are\s+you\b",
+    re.I,
+)
+
+
+def try_nokia_docs_guidance_reply(query: str) -> dict[str, Any] | None:
+    from eda_mcp_client.web.nokia_docs import is_nokia_docs_guidance_query, nokia_doc_suggestions
+
+    if not is_nokia_docs_guidance_query(query):
+        return None
+    suggestions = nokia_doc_suggestions(query, limit=6)
+    if not suggestions:
+        return None
+    lines = [
+        "Nokia platform documentation (SR Linux / SR OS 26.7) — relevant guide chapters:",
+        "",
+    ]
+    for i, s in enumerate(suggestions, 1):
+        lines.append(f"{i}. **{s['label']}** — {s.get('description', '')}")
+        lines.append(f"   {s.get('url', '')}")
+        lines.append("")
+    reply = "\n".join(lines).strip()
+    return {
+        "reply": reply,
+        "reply_raw": reply,
+        "tool_trace": [],
+        "reasoning_trace": [],
+        "agent_steps": [{"round": 0, "phase": "nokia_docs_guidance", "reasoning": "Nokia docs catalog", "tools_planned": []}],
+        "formatted_tables": [],
+        "nokia_doc_suggestions": suggestions,
+    }
+
+
+
+def try_ip_prefix_catalog_reply(query: str) -> dict[str, Any] | None:
+    """Full curated IP-prefix EQL catalog (filter further on the EQL tab)."""
+    from eda_mcp_client.web.ip_prefix_catalog import (
+        is_ip_prefix_catalog_query,
+        ip_prefix_catalog_suggestions,
+    )
+
+    if not is_ip_prefix_catalog_query(query):
+        return None
+    suggestions = ip_prefix_catalog_suggestions(query, limit=None)
+    if not suggestions:
+        return None
+    lines = [
+        "IP-prefix query catalog — use the dropdown below to pick a base query (Run or Open in EQL tab).",
+        "Open the **EQL** tab to filter further (node, NI, where). Manage entries via the collapsed **IP-prefix catalog** panel.",
+        f"{len(suggestions)} curated option(s) available.",
+    ]
+    reply = chr(10).join(lines).strip()
+    return {
+        "reply": reply,
+        "reply_raw": reply,
+        "tool_trace": [],
+        "reasoning_trace": [],
+        "agent_steps": [{"round": 0, "phase": "ip_prefix_catalog", "reasoning": "IP-prefix catalog", "tools_planned": []}],
+        "formatted_tables": [],
+        "eql_suggestions": suggestions,
+    }
+
+
+def try_service_detail_guidance_reply(query: str) -> dict[str, Any] | None:
+    """Runnable EQL options for generic service route / overlay asks."""
+    from eda_mcp_client.web.service_detail import (
+        is_service_detail_guidance_query,
+        service_detail_suggestions,
+    )
+
+    if not is_service_detail_guidance_query(query):
+        return None
+    suggestions = service_detail_suggestions(query, limit=8)
+    if not suggestions:
+        return None
+    lines = [
+        "Service route detail — pick a query to run (overlay EVPN types 1–5, underlay route-table, or SROS mac/ip-prefix).",
+        "Use **Run** below or open the **EQL** tab to refine filters (node, vnet, router).",
+        "",
+    ]
+    for i, s in enumerate(suggestions, 1):
+        lines.append(f"{i}. **{s['label']}** — {s.get('description') or s.get('reason', '')}")
+        lines.append(f"   `{s['eql']}`")
+        lines.append("")
+    reply = "\n".join(lines).strip()
+    return {
+        "reply": reply,
+        "reply_raw": reply,
+        "tool_trace": [],
+        "reasoning_trace": [],
+        "agent_steps": [{"round": 0, "phase": "service_detail_guidance", "reasoning": "Service route registry", "tools_planned": []}],
+        "formatted_tables": [],
+        "eql_suggestions": suggestions,
+    }
+
+
+def try_eql_guidance_reply(query: str) -> dict[str, Any] | None:
+    """Return EQL query options without executing them (how would I check …)."""
+    from eda_mcp_client.web.eql_path_registry import is_eql_guidance_query, registry_suggestions
+
+    if not is_eql_guidance_query(query):
+        return None
+    suggestions = registry_suggestions(query, limit=6)
+    if not suggestions:
+        return None
+    lines = [
+        "Here are EQL options you can run. Use **Run** in chat or open the **EQL** tab to edit and execute.",
+        "",
+    ]
+    for i, s in enumerate(suggestions, 1):
+        lines.append(f"{i}. **{s['label']}** — {s.get('description') or s['surface']}")
+        lines.append(f"   `{s['eql']}`")
+        lines.append("")
+    reply = "\n".join(lines).strip()
+    return {
+        "reply": reply,
+        "reply_raw": reply,
+        "tool_trace": [],
+        "reasoning_trace": [],
+        "agent_steps": [{"round": 0, "phase": "eql_guidance", "reasoning": "EQL path registry", "tools_planned": []}],
+        "formatted_tables": [],
+        "eql_suggestions": suggestions,
+    }
+
+
+def try_chat_meta_reply(config: ChatConfig, query: str) -> dict[str, Any] | None:
+    """Instant answer for which LLM/model powers chat (no MCP, no Ollama round-trip)."""
+    if not _CHAT_META_RE.search((query or "").strip()):
+        return None
+    provider = os.getenv("CHAT_PROVIDER", "ollama")
+    web = "enabled" if config.enable_web else "disabled"
+    reply = (
+        f"Chat is using **`{config.model}`** via **{provider}** at `{config.api_base}` "
+        f"(web search {web}, agent mode `{config.agent_mode}`)."
+    )
+    return {
+        "reply": reply,
+        "reply_raw": reply,
+        "tool_trace": [],
+        "reasoning_trace": [],
+        "agent_steps": [{"round": 0, "phase": "meta", "reasoning": "Chat config lookup", "tools_planned": []}],
+        "formatted_tables": [],
     }
 
 
@@ -1465,12 +1950,6 @@ async def run_chat(
         resp["model"] = config.model
         return resp
 
-    from eda_mcp_client.web.query_resolver import (
-        is_affirmative_web_search_followup,
-        plan_web_search_followup,
-        should_route_general_chat,
-    )
-
     prior_for_route = user_messages[:-1] if len(user_messages) > 1 else []
     if is_affirmative_web_search_followup(last_user, prior_for_route):
         search = plan_web_search_followup(last_user, prior_for_route)
@@ -1479,6 +1958,12 @@ async def run_chat(
             user_messages,
             force_web_search_query=(search or {}).get("query"),
         )
+
+    guidance = try_ip_prefix_catalog_reply(last_user) or try_service_detail_guidance_reply(last_user) or try_nokia_docs_guidance_reply(last_user) or try_eql_guidance_reply(last_user)
+    if guidance:
+        guidance["messages"] = user_messages
+        guidance["model"] = config.model
+        return guidance
 
     if should_route_general_chat(last_user, prior_for_route, [], workflow_agent=False):
         return await _run_general_chat(config, user_messages)
@@ -1530,9 +2015,23 @@ async def run_chat(
             resp["model"] = config.model
             return resp
 
-  # Direct prefetch for known list/detail/prompt queries (skip unreliable Ollama tool_calls)
-    prefetch_calls: list[dict[str, Any]] = []
-    if not config.is_full_agent:
+  # Fast intent router → prefetch, disambiguate, guidance, or agent
+    intent = route_query(last_user, user_messages) if not config.is_full_agent else None
+    prefetch_calls: list[dict[str, Any]] = list(intent.tool_calls) if intent else []
+    if intent and intent.branch == "guidance" and not prefetch_calls:
+        reply = f"**Why:** {intent.reasoning}"
+        return {
+            "reply": reply,
+            "reply_raw": "",
+            "messages": user_messages,
+            "tool_trace": [],
+            "reasoning_trace": [{"round": 0, "content": intent.reasoning, "tools": []}],
+            "agent_steps": [{"round": 0, "phase": "guidance", "reasoning": intent.reasoning, "tools_planned": []}],
+            "formatted_tables": [],
+            "eql_suggestions": intent.eql_suggestions,
+            "model": config.model,
+        }
+    if not config.is_full_agent and not prefetch_calls:
         prefetch_calls = resolve_prefetch_calls(last_user, user_messages)
     if not prefetch_calls:
         vnet_prefetch = plan_vnet_template_prefetch(last_user)
@@ -1741,8 +2240,9 @@ async def run_chat(
                 "model": config.model,
             }
 
+        resolved_mcp_tools = await resolve_mcp_tools_for_chat(mcp_tools, with_mcp)
         tools = build_workflow_tool_catalog(
-            LOCAL_TOOLS, mcp_tools, enable_web=False, web_tools=WEB_TOOLS
+            LOCAL_TOOLS, resolved_mcp_tools, enable_web=False, web_tools=WEB_TOOLS
         )
         workflow_agent = True
         discovery_lines: list[str] = []
@@ -1772,7 +2272,7 @@ async def run_chat(
                 dentry["error"] = format_error(exc)
             workflow_trace.append(dentry)
 
-        system = build_system_prompt(mcp_tools, last_user) + WORKFLOW_MODE_APPENDIX + workflow_appendix_for(pname)
+        system = build_system_prompt(resolved_mcp_tools, last_user) + WORKFLOW_MODE_APPENDIX + workflow_appendix_for(pname)
         system += f"\n\n## Workflow `{pname}`\n{workflow_text}"
         if discovery_lines:
             system += "\n\n## Cluster discovery (prefetched)\n" + "\n".join(discovery_lines)
@@ -1783,7 +2283,8 @@ async def run_chat(
         )
         messages = [{"role": "system", "content": system}, *prior, {"role": "user", "content": execute_msg}]
     else:
-        system = build_system_prompt(mcp_tools, last_user)
+        resolved_mcp_tools = await resolve_mcp_tools_for_chat(mcp_tools, with_mcp)
+        system = build_system_prompt(resolved_mcp_tools, last_user)
         if config.is_full_agent:
             system += (
                 "\n\n**Agent mode: full** — prefetch is disabled. You must choose and call tools "
@@ -1791,14 +2292,44 @@ async def run_chat(
             )
         messages = [{"role": "system", "content": system}]
         messages.extend(user_messages)
+    if prefetch_calls and prefetch_calls[0].get("name") == "_disambiguate_platform":
+        from eda_mcp_client.web.eql_filters import build_view_eql
+        from eda_mcp_client.web.eql_views import VIEWS_BY_KEY
+
+        args = prefetch_calls[0].get("arguments") or {}
+        opts = args.get("options") or []
+        reason = prefetch_calls[0].get("_reason") or "Choose platform"
+        eql_suggestions = []
+        for o in opts:
+            view = VIEWS_BY_KEY.get(o.get("view", ""))
+            if not view:
+                continue
+            eql_suggestions.append({
+                "label": o.get("label", view.label),
+                "description": o.get("cli", view.description),
+                "eql": build_view_eql(view, None),
+                "tool": "query_eda_view",
+                "arguments": {"view": view.key, "filters": {}},
+            })
+        reply = f"**Why:** {reason}\n\n**Platform?** SR Linux and SR OS use different commands for EVPN IP-prefix routes. Pick one:"
+        return {
+            "reply": reply,
+            "reply_raw": "",
+            "messages": user_messages,
+            "tool_trace": [],
+            "reasoning_trace": [{"round": 0, "content": reason, "tools": []}],
+            "agent_steps": [{"round": 0, "phase": "disambiguate", "reasoning": reason, "tools_planned": []}],
+            "formatted_tables": [],
+            "eql_suggestions": eql_suggestions,
+            "model": config.model,
+        }
+
     if prefetch_calls and prefetch_calls[0].get("name") == "_suggestions":
         args = prefetch_calls[0].get("arguments") or {}
         sug_data = args.get("suggestions") or []
         suggestions = [Suggestion(s["resource_type"], s["label"], s["hint"]) for s in sug_data]
-        reply = format_suggestions_markdown(
-            suggestions,
-            "Your query matches several MPLS/LDP resource types.",
-        )
+        preamble = args.get("preamble") or "Your query matches several resource types."
+        reply = format_suggestions_markdown(suggestions, preamble)
         return {
             "reply": reply,
             "reply_raw": "",
@@ -1821,7 +2352,7 @@ async def run_chat(
         agent_steps: list[dict[str, Any]] = [{
             "round": 0,
             "phase": "prefetch",
-            "reasoning": "Matched list query — fetching data directly",
+            "reasoning": (intent.reasoning if intent else None) or prefetch_calls[0].get("_reason") or "Matched query — fetching data directly",
             "tools_planned": [c["name"] for c in prefetch_calls],
         }]
         for call in prefetch_calls:
@@ -1863,9 +2394,39 @@ async def run_chat(
                 d = displays[-1] if displays else {}
                 title = d.get("title", prefetch_calls[0]["name"])
                 summary = d.get("summary") or "Done."
-                reply = f"**{title}** ? {summary}"
+                pre = prefetch_calls[0].get("_reason") or ""
+                eql_line = ""
+                for e in trace:
+                    sc = (e.get("result") or {}).get("structuredContent") or e.get("result") or {}
+                    if isinstance(sc, dict) and sc.get("eql"):
+                        eql_line = f"\n\n`{sc['eql']}`"
+                        break
+                if pre:
+                    reply = f"**Why:** {pre}{eql_line}\n\n**{title}** — {summary}"
+                else:
+                    reply = f"**{title}** — {summary}{eql_line}"
             extra_suggestions = []
-            if re.match(r"^\s*get\b", last_user or "", re.I):
+            if prefetch_calls and prefetch_calls[0].get("name") == "query_eda_view":
+                pf_args = prefetch_calls[0].get("arguments") or {}
+                pf_filters = pf_args.get("filters") or {}
+                if pf_args.get("view") == "allocations" and not pf_filters.get("pool"):
+                    from eda_mcp_client.web.query_resolver import allocation_pool_suggestions_from_display
+
+                    for entry in trace:
+                        disp = entry.get("display")
+                        if disp:
+                            extra_suggestions = [
+                                {
+                                    "resource_type": s.resource_type,
+                                    "label": s.label,
+                                    "hint": s.hint,
+                                    "command": s.command,
+                                }
+                                for s in allocation_pool_suggestions_from_display(disp)
+                            ]
+                            if extra_suggestions:
+                                break
+            if not extra_suggestions and re.match(r"^\s*get\b", last_user or "", re.I):
                 from eda_mcp_client.web.query_resolver import plan_list_query
                 lp = plan_list_query(last_user)
                 if lp and lp.suggestions:
@@ -1917,7 +2478,11 @@ async def run_chat(
         choice_tool = "auto"
         if (workflow_agent or config.is_full_agent) and round_idx == 0 and not any(e.get('round', 0) > 0 for e in trace):
             choice_tool = "required"
-        agent_tools = tools if workflow_agent else build_llm_tool_catalog(mcp_tools, enable_web=config.enable_web)
+        agent_tools = (
+            tools
+            if workflow_agent
+            else build_llm_tool_catalog(resolved_mcp_tools, enable_web=config.enable_web)
+        )
         data = await chat_completion(config, messages, agent_tools, tool_choice=choice_tool)
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}

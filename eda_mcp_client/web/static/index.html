@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EDA MCP Client</title>
-  <link rel="stylesheet" href="/static/style.css?v=7" />
+  <title>Acme.Com</title>
+  <link rel="stylesheet" href="/static/style.css?v=26" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="logo">EDA</span>
       <div>
-        <h1>MCP Client</h1>
+        <h1>Acme.Com</h1>
         <p class="subtitle">Nokia Event-Driven Automation</p>
       </div>
     </div>
@@ -19,13 +19,14 @@
       <span id="auth-user" class="auth-user"></span>
       <button type="button" id="auth-logout" class="btn secondary">Log out</button>
     </div>
-    <button type="button" id="auth-login-btn" class="btn secondary hidden">Log in</button>
+    <button type="button" id="auth-login-btn" class="btn secondary hidden">Sign in</button>
     <div id="status" class="status loading">Connecting…</div>
   </header>
 
   <main class="layout chat-active">
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="chat">Chat</button>
+      <button class="tab" data-tab="eql">EQL</button>
       <button class="tab" data-tab="transactions">Transactions</button>
       <button class="tab" data-tab="tools">Tools</button>
       <button class="tab" data-tab="prompts">Prompts</button>
@@ -60,8 +61,9 @@
               <p class="muted tool-hint">Lists all <strong>WorkflowDefinition</strong> resources (via <code>list-eda-resources</code>). The MCP <code>list-workflows</code> tool returns workflow instances; definitions are queried as CRs.</p>
             </div>
             <div id="get-eda-resource-tool-form" class="hidden tool-form">
-              <label for="get-cr-preset">Resource type</label>
-              <select id="get-cr-preset" class="search"></select>
+              <label for="get-cr-preset-filter">Resource type</label>
+              <input id="get-cr-preset-filter" class="search" type="search" placeholder="Filter resource types…" autocomplete="off" />
+              <select id="get-cr-preset" class="search cr-type-list" size="8"></select>
               <label for="get-cr-name">Name</label>
               <input id="get-cr-name" class="search" placeholder="e.g. node-1 (leave empty to list all)" />
               <p class="muted tool-hint">Leave name empty to list every resource of the selected type.</p>
@@ -76,8 +78,9 @@
               </details>
             </div>
             <div id="list-eda-resources-tool-form" class="hidden tool-form">
-              <label for="list-cr-preset">Resource type</label>
-              <select id="list-cr-preset" class="search"></select>
+              <label for="list-cr-preset-filter">Resource type</label>
+              <input id="list-cr-preset-filter" class="search" type="search" placeholder="Filter resource types…" autocomplete="off" />
+              <select id="list-cr-preset" class="search cr-type-list" size="8"></select>
               <label for="list-cr-name">Name</label>
               <input id="list-cr-name" class="search" value="all" placeholder="all" />
               <p class="muted tool-hint">Use <code>all</code> to list every resource of this kind.</p>
@@ -236,6 +239,102 @@
     </section>
 
     
+
+    <section id="panel-eql" class="panel">
+      <div class="eql-layout">
+        <div class="eql-main">
+          <div class="pane-header eql-toolbar">
+            <h2>Query Builder <span id="eql-suggest-source" class="eql-source muted"></span></h2>
+            <div class="eql-toolbar-actions">
+              <button id="eql-clear" class="btn secondary" type="button">Clear</button>
+              <button id="eql-run" class="btn primary" type="button">Query</button>
+            </div>
+          </div>
+
+          <div class="eql-aliases" id="eql-aliases">
+            <div class="eql-aliases-header">
+              <h3>Approved aliases</h3>
+              <div class="eql-aliases-actions">
+                <select id="eql-alias-platform" class="search eql-alias-filter" aria-label="Filter platform">
+                  <option value="all">All platforms</option>
+                  <option value="normal">Normal</option>
+                  <option value="srl">SRL</option>
+                  <option value="sros">SROS</option>
+                </select>
+                <select id="eql-alias-category" class="search eql-alias-filter" aria-label="Filter category">
+                  <option value="all">All categories</option>
+                  <option value="routes">routes</option>
+                  <option value="evpn">evpn</option>
+                  <option value="ldp">ldp</option>
+                  <option value="tunnels">tunnels</option>
+                  <option value="alarms">alarms</option>
+                  <option value="wan">wan</option>
+                  <option value="fabric">fabric</option>
+                  <option value="ops">ops</option>
+                  <option value="mpls">mpls</option>
+                  <option value="general">general</option>
+                </select>
+                <label class="eql-alias-check"><input type="checkbox" id="eql-alias-show-disabled" /> Show disabled</label>
+                <button id="eql-alias-add" class="btn secondary" type="button">Add</button>
+                <button id="eql-alias-refresh" class="btn secondary" type="button" title="Reload">↻</button>
+                <button id="eql-alias-trash-toggle" class="btn secondary" type="button" title="Show trash">Trash</button>
+              </div>
+            </div>
+            <div id="eql-alias-groups" class="eql-alias-groups"></div>
+            <div id="eql-alias-trash" class="eql-alias-trash hidden"></div>
+            <p class="muted eql-alias-hint">Grouped by platform → category. Click fills EQL; double-click runs. Prefer <strong>Disable</strong>; Delete archives to Trash (restorable).</p>
+          </div>
+
+          <div class="eql-compare" id="eql-compare">
+            <div class="eql-compare-header">
+              <h3>Compare nodes</h3>
+              <div class="eql-compare-actions">
+                <input id="eql-compare-filter" class="search" placeholder="Filter nodes…" aria-label="Filter managed nodes" />
+                <select id="eql-compare-preset" class="search" aria-label="Preset shortcuts">
+                  <option value="">Presets (optional)</option>
+                  <option value="result">From last result</option>
+                  <option value="dc1">DC1: dc-gw-1 ↔ dc-gw-2</option>
+                  <option value="dc2">DC2: dc-gw-3 ↔ dc-gw-4</option>
+                  <option value="dcgw-all">All dc-gw-*</option>
+                  <option value="clear">Clear selection</option>
+                </select>
+                <input id="eql-compare-key" class="search" placeholder="Compare key (auto)" title="Row key field, e.g. ipv4-prefix or ip-prefix" />
+                <button id="eql-compare-refresh-nodes" class="btn secondary" type="button" title="Reload TopoNodes">↻ nodes</button>
+                <button id="eql-compare-run" class="btn secondary" type="button">Diff last result</button>
+              </div>
+            </div>
+            <div id="eql-compare-nodes" class="eql-compare-nodes" role="group" aria-label="Managed nodes"></div>
+            <div id="eql-compare-results" class="eql-compare-results hidden"></div>
+            <p class="muted eql-alias-hint">Pick any managed TopoNodes (multi-select). Last EQL result nodes are highlighted. Diff by prefix key after running a query.</p>
+          </div>
+
+          <label for="eql-tab-namespace">Namespace (optional)</label>
+          <select id="eql-tab-namespace" class="search">
+            <option value="">All namespaces (cluster-wide)</option>
+          </select>
+          <label for="eql-tab-input">Query</label>
+          <div class="eql-input-wrap">
+            <textarea id="eql-tab-input" rows="6" spellcheck="false" class="search mono" placeholder="Type .namespace… or ask what you want to check"></textarea>
+            <ul id="eql-suggest" class="eql-suggest hidden" role="listbox" aria-label="EQL suggestions"></ul>
+          </div>
+          <div class="eql-run-bar">
+            <button id="eql-clear-bottom" class="btn secondary" type="button">Clear</button>
+            <button id="eql-run-bottom" class="btn primary" type="button">Run query</button>
+            <span class="muted eql-run-hint">Enter applies suggestion · Ctrl+Enter runs query · Esc closes suggestions</span>
+          </div>
+          <div id="eql-results" class="eql-results hidden"></div>
+          <p class="muted tool-hint">Autocomplete appears as you type. Examples: <code>.namespace.resources.cr.core_eda_nokia_com.v1.toponode</code> · MAC table · active alarms.</p>
+        </div>
+        <aside class="eql-side">
+          <div class="pane-header">
+            <h2>History</h2>
+            <button id="eql-history-clear" class="btn secondary" type="button">Clear</button>
+          </div>
+          <ul id="eql-history" class="eql-history item-list"></ul>
+        </aside>
+      </div>
+    </section>
+
     <section id="panel-chat" class="panel active">
       <div class="chat-layout">
         <div class="chat-header">
@@ -243,6 +342,22 @@
           <p id="chat-status" class="muted">Checking configuration…</p>
           <button id="chat-clear" class="btn secondary">Clear</button>
         </div>
+        <details class="ip-prefix-catalog" id="ip-prefix-catalog">
+          <summary>IP-prefix catalog (CRUD)</summary>
+          <div class="eql-aliases-actions ip-prefix-catalog-actions">
+            <select id="ipcat-platform" class="search eql-alias-filter" aria-label="Filter platform">
+              <option value="all">all platforms</option>
+              <option value="normal">normal</option>
+              <option value="srl">srl</option>
+              <option value="sros">sros</option>
+            </select>
+            <label class="eql-alias-check"><input type="checkbox" id="ipcat-show-disabled" /> Show disabled</label>
+            <button id="ipcat-add" class="btn secondary" type="button">Add</button>
+            <button id="ipcat-refresh" class="btn secondary" type="button" title="Reload">↻</button>
+          </div>
+          <div id="ipcat-groups" class="eql-alias-groups"></div>
+          <p class="muted eql-alias-hint">Chat <code>show ip prefixes</code> lists enabled base queries. Filter further on the <strong>EQL</strong> tab. Platforms: normal / SRL / SROS.</p>
+        </details>
         <div id="chat-messages" class="chat-messages scroll-region">
           <div class="chat-bubble assistant">
             <p>Ask about your EDA cluster, transactions, or MCP tools. Reasoning and tool picks appear before each answer. I can call MCP tools and search the web.</p>
@@ -256,6 +371,7 @@
           <div class="chat-actions">
             <span id="chat-hint" class="muted">Enter to send · Shift+Enter for newline</span>
             <button type="button" id="chat-send" class="btn primary" disabled>Send</button>
+            <button type="button" id="chat-cancel" class="btn danger hidden" title="Stop this request">Cancel</button>
           </div>
         </div>
       </div>
@@ -284,7 +400,7 @@
       <div class="pane-header">
         <h2>Output</h2>
         <div class="output-actions">
-          <button id="toggle-raw-output" class="btn secondary hidden">Raw JSON</button>
+          <button id="toggle-raw-output" class="btn secondary hidden">Show JSON</button>
           <button id="clear-output" class="btn secondary">Clear</button>
         </div>
       </div>
@@ -293,17 +409,75 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=51"></script>
+  <script src="/static/app.js?v=83"></script>
 
   <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">
       <h2 id="login-title">Sign in to EDA</h2>
-      <p class="muted">You will be redirected to Keycloak. Your EDA permissions follow your assigned roles.</p>
+      <p id="login-help" class="muted">You will be redirected to Keycloak. Your EDA permissions follow your assigned roles.</p>
       <a id="login-keycloak" class="btn secondary login-keycloak" href="/api/auth/login">Continue to Keycloak</a>
+      <form id="login-password-form" class="hidden" autocomplete="on">
+        <label for="login-username">Username</label>
+        <input id="login-username" name="username" class="search" />
+        <label for="login-password">Password</label>
+        <input id="login-password" name="password" type="password" class="search" />
+        <button type="submit" id="login-submit" class="btn primary">Sign in</button>
+      </form>
       <p id="login-error" class="login-error hidden"></p>
       <button type="button" id="login-cancel" class="btn secondary">Cancel</button>
     </div>
   </div>
 
+
+    <dialog id="eql-alias-dialog" class="eql-alias-dialog">
+      <form method="dialog" id="eql-alias-form" class="eql-alias-form">
+        <h3 id="eql-alias-dialog-title">Add alias</h3>
+        <input type="hidden" id="eql-alias-edit-id" />
+        <label>Short alias <input id="eql-alias-field-alias" class="search" required /></label>
+        <label>Title <input id="eql-alias-field-title" class="search" /></label>
+        <label>Platform
+          <select id="eql-alias-field-platform" class="search">
+            <option value="normal">normal</option>
+            <option value="srl">srl</option>
+            <option value="sros">sros</option>
+            <option value="any">any</option>
+          </select>
+        </label>
+        <label>Category <input id="eql-alias-field-category" class="search" placeholder="wan / mpls / fabric / ops" /></label>
+        <label>Description <input id="eql-alias-field-description" class="search" /></label>
+        <label>Native EQL <textarea id="eql-alias-field-eql" class="search mono" rows="4" required></textarea></label>
+        <label class="eql-alias-check"><input type="checkbox" id="eql-alias-field-enabled" checked /> Enabled</label>
+        <div class="eql-alias-form-actions">
+          <button value="cancel" class="btn secondary" type="submit">Cancel</button>
+          <button id="eql-alias-save" value="save" class="btn primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+
 </body>
 </html>
+
+    <dialog id="ipcat-dialog" class="eql-alias-dialog">
+      <form method="dialog" id="ipcat-form" class="eql-alias-form">
+        <h3 id="ipcat-dialog-title">Add IP-prefix query</h3>
+        <input type="hidden" id="ipcat-edit-id" />
+        <label>Title <input id="ipcat-field-title" class="search" required /></label>
+        <label>Platform
+          <select id="ipcat-field-platform" class="search">
+            <option value="normal">normal</option>
+            <option value="srl">srl</option>
+            <option value="sros">sros</option>
+          </select>
+        </label>
+        <label>Group <input id="ipcat-field-group" class="search" placeholder="installed / evpn-rib / wan-counters / mpls" /></label>
+        <label>Description <input id="ipcat-field-description" class="search" /></label>
+        <label>View key (optional) <input id="ipcat-field-view" class="search" placeholder="srl_evpn_rt5_ip_prefix" /></label>
+        <label>Native EQL <textarea id="ipcat-field-eql" class="search mono" rows="4" required></textarea></label>
+        <label class="eql-alias-check"><input type="checkbox" id="ipcat-field-enabled" checked /> Enabled</label>
+        <div class="eql-alias-form-actions">
+          <button value="cancel" class="btn secondary" type="submit">Cancel</button>
+          <button id="ipcat-save" value="save" class="btn primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+
