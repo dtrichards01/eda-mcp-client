@@ -2,6 +2,8 @@ const $ = (sel) => document.querySelector(sel);
 const output = $("#output");
 let selectedTool = null;
 let selectedPrompt = null;
+let selectedWizardEntry = null;
+
 let cachedTransactions = [];
 let selectedTransactionId = null;
 let chatInFlight = false;
@@ -149,6 +151,7 @@ function hideEqlSuggest() {
 
 
 function clearEqlQuery() {
+  if (typeof eqlLiveIsOn === "function" && eqlLiveIsOn()) stopEqlLive({ silent: true });
   const input = $("#eql-tab-input");
   if (input) {
     input.value = "";
@@ -277,6 +280,11 @@ async function renderEqlTabResults(result, eqlQuery = "") {
   }
 }
 
+
+function eqlUserPreserveFields(query) {
+  return /\bfields\s*\[/i.test(query || "");
+}
+
 async function runEqlTabQuery(query) {
   const eql = (query ?? $("#eql-tab-input")?.value ?? "").trim();
   if (!eql) throw new Error("EQL query is required");
@@ -286,18 +294,514 @@ async function runEqlTabQuery(query) {
   hideEqlSuggest();
   const result = await api("/api/eql/run", {
     method: "POST",
-    body: JSON.stringify({ eql: scoped }),
+    body: JSON.stringify({ eql: scoped, preserve_fields: eqlUserPreserveFields(eql) }),
   });
   eqlLastResultRows = extractEqlRows(result);
-  populateCompareNodesFromRows(eqlLastResultRows);
+  populateCompareNodesFromRows(eqlLastResultRows, scoped || eql);
   await renderEqlTabResults(result, scoped);
+  try {
+    persistEqlTabUi();
+  } catch {
+    /* ignore */
+  }
   $("#eql-tab-input")?.focus();
   return result;
 }
 
 
-async function appendChatToolResult(toolName, result) {
-  const box = $("#chat-messages");
+// ---------------------------------------------------------------- EQL live mode
+// Opt-in "show on change": server streams EDA's native /events EQL subscription and
+// falls back to periodic re-query for paths that cannot stream. Tokens stay
+// server-side; the browser authenticates with its session cookie only.
+let eqlLiveSocket = null;
+let eqlLiveActive = false;
+let eqlLiveQuery = "";
+let eqlLiveTransport = "";
+/** Server's explanation for falling back to polling — kept so it survives snapshots. */
+let eqlLiveReason = "";
+let eqlLivePollIntervalMs = 0;
+let eqlLiveLastUpdate = 0;
+let eqlLiveClosingByUser = false;
+let eqlLiveReconnectTimer = null;
+let eqlLiveReconnectAttempt = 0;
+let eqlLiveClockTimer = null;
+let eqlLivePersistedAt = 0;
+// Bumped on every start/stop so an in-flight async render can tell it is stale.
+let eqlLiveGeneration = 0;
+
+function eqlLiveIsOn() {
+  return eqlLiveActive;
+}
+
+function setEqlLiveIndicator(state, detail = "", counts = null) {
+  const wrap = $("#eql-live-status");
+  const dot = $("#eql-live-dot");
+  const text = $("#eql-live-state-text");
+  const changes = $("#eql-live-changes");
+  if (!wrap) return;
+  // "stopped" stays visible so the last-update time survives after Stop; the pill is
+  // only hidden by a silent stop (Clear / tab teardown / page unload).
+  wrap.classList.remove("hidden");
+  // A polled query is "live" to the state machine but must never look like a stream.
+  const effective = state === "live" && eqlLiveTransport === "poll" ? "polling" : state;
+  if (dot) dot.className = `eql-live-dot eql-live-dot-${effective}`;
+  const pollLabel = `polled every ${Math.round((eqlLivePollIntervalMs || 8000) / 1000)}s`;
+  const labels = {
+    connecting: "connecting…",
+    connected: "connected",
+    live: eqlLiveTransport === "poll" ? pollLabel : "streaming",
+    polling: pollLabel,
+    reconnecting: "reconnecting…",
+    stopped: "stopped",
+    error: "error",
+  };
+  if (text) {
+    text.textContent = labels[effective] || effective;
+    text.title = detail || eqlLiveReason || "";
+  }
+  wrap.classList.toggle("is-poll", effective === "polling");
+  if (changes) {
+    if (counts && (counts.added || counts.changed || counts.removed)) {
+      const parts = [];
+      if (counts.added) parts.push(`+${counts.added}`);
+      if (counts.changed) parts.push(`~${counts.changed}`);
+      if (counts.removed) parts.push(`-${counts.removed}`);
+      changes.textContent = parts.join(" ");
+      changes.title = `${counts.added || 0} added, ${counts.changed || 0} changed, ${counts.removed || 0} removed`;
+    } else {
+      changes.textContent = "";
+      changes.title = "";
+    }
+  }
+  updateEqlLiveClock();
+  syncEqlTransportUi();
+  renderEqlTransportNote();
+}
+
+function updateEqlLiveClock() {
+  const el = $("#eql-live-updated");
+  if (!el) return;
+  if (!eqlLiveLastUpdate) {
+    el.textContent = "";
+    return;
+  }
+  const secs = Math.max(0, Math.round((Date.now() - eqlLiveLastUpdate) / 1000));
+  const stamp = new Date(eqlLiveLastUpdate).toLocaleTimeString();
+  el.textContent = secs < 2 ? `updated just now` : `updated ${secs}s ago`;
+  el.title = `Last update ${stamp}`;
+}
+
+function setEqlLiveButton(on) {
+  const btn = $("#eql-live-toggle");
+  if (btn) {
+    btn.classList.toggle("primary", on);
+    btn.classList.toggle("secondary", !on);
+    btn.classList.toggle("eql-live-on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.textContent = on ? "Live ●" : "Live";
+    btn.title = on
+      ? "Stop live updates and close the subscription"
+      : "Stream results as state changes (EDA /events)";
+  }
+  $("#eql-live-interval")?.classList.toggle("hidden", !on);
+  $("#eql-compare-follow-wrap")?.classList.toggle("hidden", !on);
+  syncEqlTransportUi();
+}
+
+/* ===== Streaming vs polling: which one am I actually getting? ===== */
+
+const EQL_POLLED_PATHS_KEY = "eda_eql_polled_paths_v1";
+
+/** Path part of a query, i.e. everything before `where` / `fields` / a filter. */
+function eqlQueryPathKey(eql) {
+  const text = String(eql || "").trim();
+  if (!text) return "";
+  return text.split(/\s+/)[0] || "";
+}
+
+// Cached because the pre-run warning is re-evaluated on every keystroke.
+let polledPathsCache = null;
+
+function loadPolledPaths() {
+  if (polledPathsCache) return polledPathsCache;
+  try {
+    const raw = JSON.parse(localStorage.getItem(EQL_POLLED_PATHS_KEY) || "[]");
+    polledPathsCache = Array.isArray(raw) ? raw.filter((p) => typeof p === "string") : [];
+  } catch {
+    polledPathsCache = [];
+  }
+  return polledPathsCache;
+}
+
+function savePolledPaths(paths) {
+  polledPathsCache = paths.slice(-80);
+  try {
+    localStorage.setItem(EQL_POLLED_PATHS_KEY, JSON.stringify(polledPathsCache));
+  } catch (_) {
+    /* quota / private mode — the warning is a nicety, never a hard requirement */
+  }
+}
+
+/**
+ * Streamability is only discoverable at runtime (the server registers the stream
+ * and watches whether it produces rows), so remember the verdict per path and warn
+ * before the next run instead of making the user press Live to find out again.
+ */
+function rememberPolledPath(eql) {
+  const key = eqlQueryPathKey(eql);
+  if (!key) return;
+  const paths = loadPolledPaths();
+  if (!paths.includes(key)) savePolledPaths([...paths, key]);
+}
+
+function forgetPolledPath(eql) {
+  const key = eqlQueryPathKey(eql);
+  if (!key) return;
+  const paths = loadPolledPaths();
+  if (paths.includes(key)) savePolledPaths(paths.filter((p) => p !== key));
+}
+
+function isKnownPolledPath(eql) {
+  const key = eqlQueryPathKey(eql);
+  return !!key && loadPolledPaths().includes(key);
+}
+
+/** The poll interval only has any effect while polling — say so rather than imply it. */
+function syncEqlTransportUi() {
+  const sel = $("#eql-live-interval");
+  if (!sel) return;
+  const streaming = eqlLiveActive && eqlLiveTransport === "stream";
+  sel.disabled = streaming;
+  sel.title = streaming
+    ? "Ignored — this path streams natively, so updates arrive as state changes"
+    : "How often the query is re-run when a path cannot stream natively";
+}
+
+/**
+ * The banner the pill cannot carry: whether this query is genuinely streamed or
+ * quietly re-run on a timer, why, and — before Live is even pressed — whether the
+ * path polled last time.
+ */
+function renderEqlTransportNote() {
+  const box = $("#eql-live-transport-note");
+  if (!box) return;
+  box.className = "eql-live-transport-note";
+  box.textContent = "";
+
+  const strong = (t) => {
+    const el = document.createElement("strong");
+    el.textContent = t;
+    return el;
+  };
+  const plain = (t) => document.createTextNode(t);
+
+  if (!eqlLiveActive) {
+    const raw = ($("#eql-tab-input")?.value || "").trim();
+    if (raw && isKnownPolledPath(raw)) {
+      box.classList.add("is-poll", "is-hint");
+      box.appendChild(strong("Heads-up: this path polls."));
+      box.appendChild(
+        plain(" Live last ran it on a timer because EDA produced no native event stream for it.")
+      );
+      return;
+    }
+    box.classList.add("hidden");
+    return;
+  }
+
+  if (eqlLiveTransport === "poll") {
+    const secs = Math.round((eqlLivePollIntervalMs || 8000) / 1000);
+    box.classList.add("is-poll");
+    box.appendChild(strong("Polled, not streamed."));
+    box.appendChild(
+      plain(` This query is re-run every ${secs}s — changes show up on the next poll, not as they happen.`)
+    );
+    if (eqlLiveReason) {
+      const why = document.createElement("span");
+      why.className = "eql-live-transport-why";
+      why.textContent = ` Reason: ${eqlLiveReason}`;
+      box.appendChild(why);
+    }
+    return;
+  }
+
+  if (eqlLiveTransport === "stream") {
+    box.classList.add("is-stream");
+    box.appendChild(strong("Streaming natively."));
+    box.appendChild(plain(" Updates are pushed by EDA /events as state changes."));
+    return;
+  }
+
+  box.classList.add("is-pending");
+  box.appendChild(plain("Working out whether this path can stream natively…"));
+}
+
+function eqlLiveWsUrl() {
+  const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${scheme}//${window.location.host}/api/eql/stream`;
+}
+
+function stopEqlLive({ silent = false } = {}) {
+  eqlLiveActive = false;
+  eqlLiveClosingByUser = true;
+  eqlLiveGeneration += 1;
+  eqlLiveReconnectAttempt = 0;
+  clearTimeout(eqlLiveReconnectTimer);
+  eqlLiveReconnectTimer = null;
+  clearInterval(eqlLiveClockTimer);
+  eqlLiveClockTimer = null;
+  const sock = eqlLiveSocket;
+  eqlLiveSocket = null;
+  if (sock) {
+    try {
+      if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ action: "stop" }));
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      sock.close();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  eqlLiveTransport = "";
+  setEqlLiveButton(false);
+  if (!silent) setEqlLiveIndicator("stopped", "stopped by user");
+  else $("#eql-live-status")?.classList.add("hidden");
+  renderEqlTransportNote();
+  try {
+    persistEqlTabUi();
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function startEqlLive() {
+  const raw = ($("#eql-tab-input")?.value || "").trim();
+  if (!raw) {
+    showOutput("EQL query is required for Live mode", true);
+    return;
+  }
+  const namespace = ($("#eql-tab-namespace")?.value || "").trim();
+  eqlLiveQuery = scopeEqlToNamespace(raw, namespace);
+  saveEqlHistory(raw);
+  hideEqlSuggest();
+
+  eqlLiveActive = true;
+  eqlLiveClosingByUser = false;
+  eqlLiveGeneration += 1;
+  eqlLiveTransport = "";
+  eqlLiveReason = "";
+  eqlLivePollIntervalMs = Number($("#eql-live-interval")?.value || 8000);
+  setEqlLiveButton(true);
+  setEqlLiveIndicator("connecting", "opening subscription");
+  clearInterval(eqlLiveClockTimer);
+  eqlLiveClockTimer = setInterval(updateEqlLiveClock, 1000);
+  openEqlLiveSocket();
+}
+
+function openEqlLiveSocket() {
+  if (!eqlLiveActive) return;
+  let sock;
+  try {
+    sock = new WebSocket(eqlLiveWsUrl());
+  } catch (err) {
+    setEqlLiveIndicator("error", err?.message || "cannot open socket");
+    return;
+  }
+  eqlLiveSocket = sock;
+
+  sock.onopen = () => {
+    eqlLiveReconnectAttempt = 0;
+    const interval = Number($("#eql-live-interval")?.value || 8000);
+    sock.send(
+      JSON.stringify({
+        action: "start",
+        eql: eqlLiveQuery,
+        mode: "auto",
+        poll_interval_ms: interval,
+        preserve_fields: eqlUserPreserveFields(eqlLiveQuery),
+      }),
+    );
+  };
+
+  sock.onmessage = (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    handleEqlLiveMessage(msg);
+  };
+
+  sock.onerror = () => {
+    if (eqlLiveActive) setEqlLiveIndicator("reconnecting", "socket error");
+  };
+
+  sock.onclose = () => {
+    if (eqlLiveSocket === sock) eqlLiveSocket = null;
+    if (!eqlLiveActive || eqlLiveClosingByUser) return;
+    eqlLiveReconnectAttempt += 1;
+    const delay = Math.min(1000 * 2 ** (eqlLiveReconnectAttempt - 1), 15000);
+    setEqlLiveIndicator("reconnecting", `retry in ${Math.round(delay / 1000)}s`);
+    clearTimeout(eqlLiveReconnectTimer);
+    eqlLiveReconnectTimer = setTimeout(openEqlLiveSocket, delay);
+  };
+}
+
+function handleEqlLiveMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  // Messages already in flight when Stop was pressed must not revive the indicator.
+  if (!eqlLiveActive && msg.type !== "error") return;
+  if (msg.type === "status") {
+    if (msg.transport) eqlLiveTransport = msg.transport;
+    if (msg.poll_interval_ms) eqlLivePollIntervalMs = msg.poll_interval_ms;
+    if (msg.state === "polling") {
+      // The server only explains the fallback once, in this status message.
+      eqlLiveReason = msg.detail || "";
+      rememberPolledPath(eqlLiveQuery);
+    } else if (msg.state === "live") {
+      eqlLiveReason = "";
+      forgetPolledPath(eqlLiveQuery);
+    }
+    setEqlLiveIndicator(msg.state || "connected", msg.detail || "");
+    return;
+  }
+  if (msg.type === "error") {
+    if (msg.auth) {
+      stopEqlLive({ silent: true });
+      handleSessionExpired(msg.message);
+      return;
+    }
+    if (eqlLiveActive) setEqlLiveIndicator("error", msg.message || "stream error");
+    showOutput(msg.message || "Live stream error", true);
+    return;
+  }
+  if (msg.type === "snapshot") {
+    if (msg.transport) eqlLiveTransport = msg.transport;
+    if (msg.poll_interval_ms) eqlLivePollIntervalMs = msg.poll_interval_ms;
+    eqlLiveLastUpdate = (msg.ts ? msg.ts * 1000 : Date.now()) || Date.now();
+    renderEqlLiveSnapshot(msg, eqlLiveGeneration).catch((e) => showOutput(e.message, true));
+  }
+}
+
+function eqlLiveMetaLine(msg) {
+  const meta = document.createElement("div");
+  meta.className = "eql-live-meta";
+  const transportLabel =
+    msg.transport === "poll"
+      ? `polling every ${Math.round((msg.poll_interval_ms || 8000) / 1000)}s (not true streaming)`
+      : msg.transport === "query"
+        ? "initial query"
+        : "live stream (EDA /events)";
+  const c = msg.counts || {};
+  const changeTxt =
+    c.added || c.changed || c.removed
+      ? ` · ${c.added || 0} added, ${c.changed || 0} changed, ${c.removed || 0} removed`
+      : "";
+  meta.textContent = `${transportLabel} · ${new Date(eqlLiveLastUpdate).toLocaleTimeString()}${changeTxt}`;
+  if (msg.truncated) {
+    meta.textContent += ` · truncated at ${msg.max_rows} rows`;
+    meta.classList.add("eql-live-meta-warn");
+  }
+  return meta;
+}
+
+// Tables are rebuilt wholesale each tick, which would otherwise reset the user's
+// scroll position every time an update lands.
+function captureScroll(container) {
+  const wrap = container?.querySelector(".output-table-wrap");
+  return wrap ? { top: wrap.scrollTop, left: wrap.scrollLeft } : null;
+}
+
+function restoreScroll(container, pos) {
+  if (!pos) return;
+  const wrap = container?.querySelector(".output-table-wrap");
+  if (!wrap) return;
+  wrap.scrollTop = pos.top;
+  wrap.scrollLeft = pos.left;
+}
+
+async function renderEqlLiveSnapshot(msg, generation) {
+  const panel = $("#eql-results");
+  const rich = $("#output-rich");
+  const result = msg.result || {};
+  const prevPanelScroll = captureScroll(panel);
+  const prevRichScroll = captureScroll(rich);
+
+  const display = await api("/api/tools/format", {
+    method: "POST",
+    body: JSON.stringify({ name: "run_eda_eql", result: { ...result, eql: msg.eql } }),
+  });
+
+  // Stop may have been pressed while that request was in flight — a stale render
+  // would otherwise repaint the table and revive the "streaming" indicator.
+  if (generation !== eqlLiveGeneration) return;
+
+  // Keep Set A / Set B compare + SRL/SROS node highlighting in sync with live rows.
+  eqlLastResultRows = extractEqlRows(result);
+  populateCompareNodesFromRows(eqlLastResultRows, msg.eql || eqlLiveQuery);
+
+  if (panel) {
+    panel.classList.remove("hidden");
+    panel.innerHTML = "";
+    const h = document.createElement("h3");
+    h.className = "output-title";
+    const base = display?.title || "EQL Query";
+    h.textContent = display?.summary ? `${base} — ${display.summary}` : base;
+    panel.appendChild(h);
+    panel.appendChild(eqlLiveMetaLine(msg));
+
+    const cards = renderResourceCards(display);
+    if (cards) {
+      panel.appendChild(cards);
+    } else {
+      const table = renderDisplayTable(display, msg.row_flags || null);
+      if (table) {
+        table.className = "chat-table";
+        const wrap = document.createElement("div");
+        wrap.className = "output-table-wrap scroll-region";
+        wrap.appendChild(table);
+        panel.appendChild(wrap);
+      }
+    }
+    restoreScroll(panel, prevPanelScroll);
+  }
+
+  // Mirror into the Output panel too: that is where the EQL tab's results are
+  // actually readable, so live ticks must land there and not leave a stale snapshot.
+  renderToolOutputDisplay(display, result, msg.row_flags || null);
+  if (rich && !rich.classList.contains("hidden")) {
+    // Freshness indicator on the panel the user is actually watching.
+    const title = rich.querySelector(".output-title");
+    const meta = eqlLiveMetaLine(msg);
+    if (title) title.insertAdjacentElement("afterend", meta);
+    else rich.prepend(meta);
+    restoreScroll(rich, prevRichScroll);
+  }
+
+  setEqlLiveIndicator(msg.transport === "poll" ? "polling" : "live", eqlLiveReason, msg.counts);
+  maybeRefreshCompareFromLive();
+
+  // Throttle persistence: live can tick sub-second, localStorage writes must not.
+  if (Date.now() - eqlLivePersistedAt > 5000) {
+    eqlLivePersistedAt = Date.now();
+    try {
+      persistEqlTabUi();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
+function toggleEqlLive() {
+  if (eqlLiveActive) stopEqlLive();
+  else startEqlLive();
+}
+
+async function appendChatToolResult(toolName, result, opts = {}) {
+  const box = opts.mount || $("#chat-messages");
   if (!box) return;
   try {
     const formatName = toolName === "query_eda_view" || toolName === "eql" ? toolName : (toolName || "run_eda_eql");
@@ -326,17 +830,36 @@ async function appendChatToolResult(toolName, result) {
       wrap.appendChild(p);
     }
     box.appendChild(wrap);
-    box.scrollTop = box.scrollHeight;
+    const scrollBox = document.getElementById("chat-messages") || box;
+    scrollBox.scrollTop = scrollBox.scrollHeight;
     showOutput({ tool: toolName, summary: display?.summary || display?.title });
+    schedulePersistChatUi();
   } catch (e) {
     appendChatBubble("assistant", e.message, "error");
   }
 }
 
+let lastChatEqlSuggestions = [];
+
 async function runEqlFromChat(suggestion) {
   if (!suggestion?.eql && !suggestion?.tool && !suggestion?.arguments?.view) return;
   const tool = suggestion.tool || (suggestion.arguments?.view ? "query_eda_view" : "run_eda_eql");
   if (suggestion.eql) saveEqlHistory(suggestion.eql);
+  const box = $("#chat-messages");
+  const turn = document.createElement("div");
+  turn.className = "chat-eql-turn";
+  if (box) {
+    box.appendChild(turn);
+    box.scrollTop = box.scrollHeight;
+  }
+  // Options above this turn's result so the next pick stays near the output
+  if (lastChatEqlSuggestions?.length) {
+    appendEqlSuggestionCards(lastChatEqlSuggestions, {
+      mount: turn,
+      selected: suggestion,
+      title: `EQL options (${lastChatEqlSuggestions.length}) — review result below, then pick next:`,
+    });
+  }
   const result = await api("/api/eql/run", {
     method: "POST",
     body: JSON.stringify({
@@ -345,18 +868,19 @@ async function runEqlFromChat(suggestion) {
       arguments: suggestion.arguments || {},
     }),
   });
-  await appendChatToolResult(tool, result);
+  await appendChatToolResult(tool, result, { mount: turn });
 }
 
-function appendEqlSuggestionCards(suggestions) {
+function appendEqlSuggestionCards(suggestions, opts = {}) {
   if (!suggestions?.length) return;
-  const box = $("#chat-messages");
+  lastChatEqlSuggestions = suggestions;
+  const box = opts.mount || $("#chat-messages");
   if (!box) return;
   const wrap = document.createElement("div");
   wrap.className = "chat-eql-suggestions";
   const title = document.createElement("div");
   title.className = "chat-suggestion-label";
-  title.textContent = `EQL options (${suggestions.length}) — pick one:`;
+  title.textContent = opts.title || `EQL options (${suggestions.length}) — pick one:`;
   wrap.appendChild(title);
 
   const row = document.createElement("div");
@@ -409,6 +933,14 @@ function appendEqlSuggestionCards(suggestions) {
     pathEl.textContent = s.eql || "";
   }
   select.addEventListener("change", syncMeta);
+  if (opts.selected) {
+    const idx = suggestions.indexOf(opts.selected);
+    if (idx >= 0) select.value = String(idx);
+    else {
+      const byEql = suggestions.findIndex((s) => s?.eql && s.eql === opts.selected.eql);
+      if (byEql >= 0) select.value = String(byEql);
+    }
+  }
   syncMeta();
 
   const runBtn = document.createElement("button");
@@ -427,34 +959,84 @@ function appendEqlSuggestionCards(suggestions) {
     const s = suggestions[Number(select.value)];
     if (s) openEqlTab(s.eql || "");
   };
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "btn secondary";
+  saveBtn.textContent = "Save as alias";
+  saveBtn.onclick = () => {
+    const s = suggestions[Number(select.value)];
+    if (!s) return;
+    const draft = s.save_alias || {
+      alias: (s.label || "cli mapping").toLowerCase(),
+      title: s.label || "CLI mapping",
+      platform: s.platform || "any",
+      category: s.kind || "general",
+      description: s.description || "",
+      eql: s.eql || "",
+      cli_only: !!s.cli_only,
+      counter_only: !!s.counter_only,
+      note_only: !!s.note_only,
+    };
+    openEqlTab(draft.eql || s.eql || "");
+    openEqlAliasDialog({
+      alias: draft.alias,
+      title: draft.title,
+      platform: draft.platform || "any",
+      category: draft.category || "general",
+      description: draft.description || "",
+      eql: draft.eql || s.eql || "",
+      enabled: true,
+      cli_only: !!draft.cli_only,
+      counter_only: !!draft.counter_only,
+      note_only: !!draft.note_only,
+    });
+  };
 
   row.appendChild(select);
   row.appendChild(runBtn);
   row.appendChild(tabBtn);
+  row.appendChild(saveBtn);
   wrap.appendChild(row);
   wrap.appendChild(desc);
   wrap.appendChild(pathEl);
   box.appendChild(wrap);
-  box.scrollTop = box.scrollHeight;
+  const scrollBox = document.getElementById("chat-messages") || box;
+  scrollBox.scrollTop = scrollBox.scrollHeight;
 }
 
 function initEqlTab() {
   renderEqlHistory();
-  const ns = $("#eql-tab-namespace");
-  if (ns && $("#eql-namespace")?.options?.length) {
-    ns.innerHTML = $("#eql-namespace").innerHTML;
-  }
+  loadEqlNamespaces().catch(() => {});
+  renderEqlTransportNote();
   if (eqlTabInitialized) {
     loadEqlAliases().catch(() => {});
     return;
   }
   eqlTabInitialized = true;
   initEqlAliasesAndCompare();
-  const runEql = () => { hideEqlSuggest(); runEqlTabQuery().catch((e) => showOutput(e.message, true)); };
+  const runEql = () => {
+    hideEqlSuggest();
+    // While live, Run re-subscribes to the current query instead of a one-off fetch.
+    if (eqlLiveIsOn()) {
+      stopEqlLive({ silent: true });
+      startEqlLive();
+      return;
+    }
+    runEqlTabQuery().catch((e) => showOutput(e.message, true));
+  };
   $("#eql-run")?.addEventListener("click", runEql);
   $("#eql-run-bottom")?.addEventListener("click", runEql);
   $("#eql-clear")?.addEventListener("click", clearEqlQuery);
   $("#eql-clear-bottom")?.addEventListener("click", clearEqlQuery);
+  $("#eql-live-toggle")?.addEventListener("click", toggleEqlLive);
+  $("#eql-live-interval")?.addEventListener("change", () => {
+    if (!eqlLiveIsOn()) return;
+    stopEqlLive({ silent: true });
+    startEqlLive();
+  });
+  window.addEventListener("beforeunload", () => {
+    if (eqlLiveIsOn()) stopEqlLive({ silent: true });
+  });
   $("#eql-history-clear")?.addEventListener("click", () => {
     localStorage.removeItem(EQL_HISTORY_KEY);
     renderEqlHistory();
@@ -503,6 +1085,64 @@ function initEqlTab() {
     if (!e.target.closest?.(".eql-input-wrap")) hideEqlSuggest();
   });
 }
+
+function setChatLayout(isChat) {
+  document.querySelector(".layout")?.classList.toggle("chat-active", isChat);
+}
+
+document.querySelectorAll(".tab").forEach((tab) => {
+  tab.onclick = () => {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+    tab.classList.add("active");
+    $(`#panel-${tab.dataset.tab}`).classList.add("active");
+    setChatLayout(tab.dataset.tab === "chat");
+    if (tab.dataset.tab === "chat") {
+      loadChatStatus().catch(() => {});
+      ensureMcpPrompts().catch(() => {});
+    }
+    if (tab.dataset.tab === "transactions" && !cachedTransactions.length) {
+      loadTransactionList().catch((e) => showOutput(e.message, true));
+    }
+    if (tab.dataset.tab === "templates") loadVnetTemplates().catch((e) => showOutput(e.message, true));
+    if (tab.dataset.tab === "eql") initEqlTab();
+    if (tab.dataset.tab === "resources" && !$("#resource-list")?.children.length) {
+      loadResources().catch((e) => showOutput(e.message, true));
+    }
+  };
+});
+
+setChatLayout(document.querySelector(".tab.active")?.dataset.tab === "chat");
+
+$("#refresh-tools").onclick = () => loadTools().catch((e) => showOutput(e.message, true));
+$("#refresh-resources").onclick = () => loadResources().catch((e) => showOutput(e.message, true));
+$("#refresh-prompts").onclick = () => loadPrompts().catch((e) => showOutput(e.message, true));
+$("#tool-search").oninput = () => loadTools().catch(() => {});
+
+$("#call-tool").onclick = async () => {
+  if (!selectedTool) return;
+  const callBtn = $("#call-tool");
+  try {
+    callBtn.disabled = true;
+    const { toolName, args } = resolveToolCall();
+    showOutput(`Running ${toolName}…`);
+    const result = await api("/api/tools/call", {
+      method: "POST",
+      body: JSON.stringify({ name: toolName, arguments: args }),
+    });
+    if (result.isError) {
+      await showToolOutput(toolName, toolResultErrorText(result), true);
+      return;
+    }
+    await showToolOutput(toolName, result, false);
+  } catch (e) {
+    showOutput(e.message, true);
+  } finally {
+    if (callBtn) callBtn.disabled = !selectedTool;
+  }
+};
+
+$("#read-resource").onclick = () => readResourceUri($("#resource-uri").value);
 
 function highlightEqlSuggest() {
   const box = $("#eql-suggest");
@@ -567,6 +1207,12 @@ function updateAuthUI(auth) {
     loginBtn?.classList.add("hidden");
     if (userEl) userEl.textContent = auth.user?.username || "signed in";
     hideLoginModal();
+    try {
+      restoreChatUiIfNeeded(auth);
+      restoreEqlTabUiIfNeeded(auth);
+    } catch {
+      /* ignore */
+    }
   } else {
     controls?.classList.add("hidden");
     loginBtn?.classList.remove("hidden");
@@ -577,6 +1223,11 @@ function updateAuthUI(auth) {
 
 function startKeycloakLogin() {
   loginModalDismissed = false;
+  try {
+    persistChatUi("force");
+  } catch {
+    /* ignore */
+  }
   if (authState?.login_mode === "password") {
     showLoginModal("", true);
     return;
@@ -585,6 +1236,14 @@ function startKeycloakLogin() {
 }
 
 $("#auth-login-btn")?.addEventListener("click", () => startKeycloakLogin());
+$("#login-keycloak")?.addEventListener("click", (e) => {
+  try {
+    persistChatUi("force");
+  } catch {
+    /* ignore */
+  }
+  // allow default navigation to /api/auth/login
+});
 $("#login-cancel")?.addEventListener("click", () => hideLoginModal());
 $("#login-password-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -731,7 +1390,7 @@ function showOutput(data, isError = false) {
   output.style.color = isError ? "#f85149" : "#e8eef7";
 }
 
-function renderToolOutputDisplay(display, raw) {
+function renderToolOutputDisplay(display, raw, rowFlags = null) {
   const rich = $("#output-rich");
   const toggle = $("#toggle-raw-output");
   if (!rich || !output) return showOutput(raw);
@@ -744,20 +1403,25 @@ function renderToolOutputDisplay(display, raw) {
     rich.appendChild(h);
   }
 
-  const table = renderDisplayTable(display);
-  if (table) {
-    table.className = "txn-table";
-    const wrap = document.createElement("div");
-    wrap.className = "output-table-wrap scroll-region";
-    wrap.appendChild(table);
-    rich.appendChild(wrap);
-  } else if (display?.markdown) {
+  const cards = renderResourceCards(display);
+  if (cards) {
+    rich.appendChild(cards);
+  } else {
+    const table = renderDisplayTable(display, rowFlags);
+    if (table) {
+      table.className = "txn-table";
+      const wrap = document.createElement("div");
+      wrap.className = "output-table-wrap scroll-region";
+      wrap.appendChild(table);
+      rich.appendChild(wrap);
+    } else if (display?.markdown) {
     const prose = document.createElement("div");
     prose.className = display.report ? "chat-prose cr-report" : "chat-prose";
     prose.appendChild(renderDocsMarkdown(display.markdown));
     rich.appendChild(prose);
-  } else {
-    return showOutput(raw);
+    } else {
+      return showOutput(raw);
+    }
   }
 
   lastToolResult = raw;
@@ -832,6 +1496,11 @@ function isSessionExpiredPayload(body, status) {
 async function handleSessionExpired(message) {
   if (!authState.auth_enabled) return;
   const friendly = message || "Session expired. Please sign in again.";
+  try {
+    persistChatUi("force");
+  } catch {
+    /* best-effort stash before cookie clear */
+  }
   try {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
   } catch {
@@ -908,11 +1577,15 @@ async function loadStatus() {
   }
 }
 
+function listItemLabel(item) {
+  return item.name || item.key || item.title || "???";
+}
+
 function renderList(el, items, onClick, getKey) {
   el.innerHTML = "";
   for (const item of items) {
     const li = document.createElement("li");
-    li.innerHTML = `<span class="name">${item.name}</span><span class="desc">${item.description || item.title || ""}</span>`;
+    li.innerHTML = `<span class="name">${escapeHtml(listItemLabel(item))}</span><span class="desc">${escapeHtml(item.description || item.title || "")}</span>`;
     li.onclick = () => Promise.resolve(onClick(item, li)).catch((e) => showOutput(e.message, true));
     li.dataset.key = getKey(item);
     el.appendChild(li);
@@ -1034,85 +1707,203 @@ async function loadResources() {
   }
 }
 
+let cachedPromptCatalog = null;
+
+async function ensurePromptCatalog() {
+  if (cachedPromptCatalog) return cachedPromptCatalog;
+  cachedPromptCatalog = await api("/api/prompts");
+  return cachedPromptCatalog;
+}
+
+async function loadPromptNamespaces() {
+  if (cachedNamespaces) return cachedNamespaces;
+  try {
+    const data = await api("/api/namespaces");
+    cachedNamespaces = (data && data.namespaces) ? data.namespaces : (Array.isArray(data) ? data : []);
+  } catch {
+    cachedNamespaces = ["eda"];
+  }
+  return cachedNamespaces;
+}
+
+async function loadIslOptions(namespace) {
+  const ns = namespace || "eda";
+  const data = await api(`/api/prompts/options?field=isl&namespace=${encodeURIComponent(ns)}`);
+  return (data && data.options) ? data.options : [];
+}
+
+function collectFormValues() {
+  const fields = $("#prompt-wizard-fields");
+  const args = {};
+  if (!fields) return args;
+  fields.querySelectorAll("[data-arg]").forEach((el) => {
+    const key = el.dataset.arg;
+    if (el.multiple) {
+      const selected = Array.from(el.selectedOptions).map((o) => o.value).filter(Boolean);
+      if (selected.length) args[key] = selected.join(",");
+    } else {
+      const val = (el.value || "").trim();
+      if (val) args[key] = val;
+    }
+  });
+  return args;
+}
+
+function syncPromptArgsFromWizard() {
+  const ta = $("#prompt-args");
+  if (ta) ta.value = JSON.stringify(collectFormValues(), null, 2);
+}
+
+async function renderFormField(field, container, namespace) {
+  const label = document.createElement("label");
+  label.className = field.required ? "req" : "";
+  const title = field.title || field.name;
+  const hint = field.description ? `<span class="field-hint">${escapeHtml(field.description)}</span>` : "";
+  const def = field.default != null ? String(field.default) : "";
+
+  if (field.widget === "namespace") {
+    const ns = await loadPromptNamespaces();
+    const opts = ns.map((n) => `<option value="${escapeHtml(n)}"${n === def ? " selected" : ""}>${escapeHtml(n)}</option>`).join("");
+    label.innerHTML = `${escapeHtml(title)}<select data-arg="${escapeHtml(field.name)}" data-widget="namespace">${opts}</select>${hint}`;
+  } else if (field.widget === "select" && field.options) {
+    const opts = field.options.map((o) => {
+      const v = o.value != null ? o.value : o;
+      const lbl = o.label != null ? o.label : o;
+      return `<option value="${escapeHtml(String(v))}"${String(v) === def ? " selected" : ""}>${escapeHtml(String(lbl))}</option>`;
+    }).join("");
+    label.innerHTML = `${escapeHtml(title)}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
+  } else if (field.widget === "isl") {
+    const isls = await loadIslOptions(namespace);
+    const opts = isls.map((o) => {
+      const v = o.value || o.label || o;
+      return `<option value="${escapeHtml(String(v))}">${escapeHtml(String(o.label || v))}</option>`;
+    }).join("");
+    label.innerHTML = `${escapeHtml(title)}<select data-arg="${escapeHtml(field.name)}" multiple>${opts}</select>${hint}`;
+  } else if (field.widget === "number") {
+    label.innerHTML = `${escapeHtml(title)}<input type="number" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" />${hint}`;
+  } else {
+    label.innerHTML = `${escapeHtml(title)}<input type="text" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" placeholder="${field.required ? "required" : "optional"}" />${hint}`;
+  }
+  container.appendChild(label);
+  label.querySelectorAll("input,select").forEach((inp) => {
+    inp.addEventListener("input", syncPromptArgsFromWizard);
+    inp.addEventListener("change", syncPromptArgsFromWizard);
+  });
+  if (field.widget === "namespace") {
+    const sel = label.querySelector("select");
+    if (sel) sel.addEventListener("change", async () => {
+      const islSel = container.querySelector('[data-arg="interSwitchLinks"]');
+      if (!islSel) return;
+      const isls = await loadIslOptions(sel.value);
+      islSel.innerHTML = isls.map((o) => `<option value="${escapeHtml(o.value || o.label)}">${escapeHtml(o.label || o.value)}</option>`).join("");
+      syncPromptArgsFromWizard();
+    });
+  }
+}
+
+async function buildPromptWizardFields(entry) {
+  const wrap = $("#prompt-wizard-fields");
+  const ta = $("#prompt-args");
+  if (!wrap || !entry) return;
+  wrap.innerHTML = "";
+  const schema = entry.form_schema || entry.arguments || [];
+  if (!schema.length) {
+    wrap.innerHTML = '<p class="muted">No arguments required.</p>';
+    if (ta) ta.value = "{}";
+    return;
+  }
+  let namespace = "eda";
+  const nsField = schema.find((f) => f.widget === "namespace" || f.name === "namespace");
+  if (nsField && nsField.default) namespace = nsField.default;
+  for (const field of schema) {
+    await renderFormField(field, wrap, namespace);
+  }
+  syncPromptArgsFromWizard();
+}
+
+function selectPromptEntry(entry, li) {
+  selectedWizardEntry = entry;
+  selectedPrompt = entry;
+  $("#prompt-list")?.querySelectorAll("li").forEach((n) => n.classList.remove("active"));
+  if (li) li.classList.add("active");
+  $("#prompt-title").textContent = entry.title || listItemLabel(entry);
+  const mode = entry.run_mode || "run_eda_prompt";
+  const wf = entry.workflow_definition ? ` ??? ${entry.workflow_definition}` : "";
+  $("#prompt-desc").textContent = `${entry.description || ""} (${mode}${wf})`.trim();
+  buildPromptWizardFields(entry);
+  const isWorkflow = mode === "start_workflow";
+  $("#preview-prompt")?.classList.toggle("hidden", isWorkflow);
+  $("#run-prompt").disabled = false;
+  $("#run-prompt").textContent = isWorkflow ? "Run workflow (dry-run)" : "Run prompt";
+}
+
 async function loadPrompts() {
-  renderList($("#prompt-list"), await api("/api/prompts"), (prompt, li) => {
-    selectedPrompt = prompt;
-    $("#prompt-list")?.querySelectorAll("li").forEach((n) => n.classList.remove("active"));
-    li.classList.add("active");
-    $("#prompt-title").textContent = prompt.title || prompt.name;
-    $("#prompt-desc").textContent = prompt.description || "";
-    const example = {};
-    for (const arg of prompt.arguments || []) example[arg.name] = "";
-    $("#prompt-args").value = JSON.stringify(example, null, 2);
-    $("#get-prompt").disabled = false;
+  const data = await ensurePromptCatalog();
+  const prompts = (data && data.prompts) ? data.prompts : [];
+  renderList($("#prompt-list"), prompts, (prompt, li) => {
+    selectPromptEntry(prompt, li);
   }, (p) => p.name);
 }
 
-function setChatLayout(isChat) {
-  document.querySelector(".layout")?.classList.toggle("chat-active", isChat);
-}
-
-document.querySelectorAll(".tab").forEach((tab) => {
-  tab.onclick = () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
-    tab.classList.add("active");
-    $(`#panel-${tab.dataset.tab}`).classList.add("active");
-    setChatLayout(tab.dataset.tab === "chat");
-    if (tab.dataset.tab === "transactions" && !cachedTransactions.length) {
-      loadTransactionList().catch((e) => showOutput(e.message, true));
-    }
-    if (tab.dataset.tab === "templates") loadVnetTemplates().catch((e) => showOutput(e.message, true));
-    if (tab.dataset.tab === "eql") initEqlTab();
-    if (tab.dataset.tab === "resources" && !$("#resource-list")?.children.length) {
-      loadResources().catch((e) => showOutput(e.message, true));
-    }
-  };
-});
-
-setChatLayout(document.querySelector(".tab.active")?.dataset.tab === "chat");
-
-$("#refresh-tools").onclick = () => loadTools().catch((e) => showOutput(e.message, true));
-$("#refresh-resources").onclick = () => loadResources().catch((e) => showOutput(e.message, true));
-$("#refresh-prompts").onclick = () => loadPrompts().catch((e) => showOutput(e.message, true));
-$("#tool-search").oninput = () => loadTools().catch(() => {});
-
-$("#call-tool").onclick = async () => {
-  if (!selectedTool) return;
-  const callBtn = $("#call-tool");
+$("#run-prompt").onclick = async () => {
+  if (!selectedWizardEntry) return;
   try {
-    callBtn.disabled = true;
-    const { toolName, args } = resolveToolCall();
-    showOutput(`Running ${toolName}…`);
-    const result = await api("/api/tools/call", {
-      method: "POST",
-      body: JSON.stringify({ name: toolName, arguments: args }),
-    });
-    if (result.isError) {
-      await showToolOutput(toolName, toolResultErrorText(result), true);
-      return;
+    syncPromptArgsFromWizard();
+    const args = collectFormValues();
+    const mode = selectedWizardEntry.run_mode || "run_eda_prompt";
+    if (mode === "start_workflow") {
+      const defName = selectedWizardEntry.workflow_definition || selectedWizardEntry.name;
+      showOutput(`Starting ${defName} (dry-run)???`);
+      const result = await api("/api/tools/call", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "start_workflow",
+          arguments: { name: defName, arguments: args, dry_run: true },
+        }),
+      });
+      if (result.isError) {
+        await showToolOutput("start_workflow", toolResultErrorText(result), true);
+        return;
+      }
+      await showToolOutput("start_workflow", result, false);
+    } else {
+      showOutput(`Running prompt ${selectedWizardEntry.name}???`);
+      const result = await api("/api/tools/call", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "run_eda_prompt",
+          arguments: { name: selectedWizardEntry.name, arguments: args },
+        }),
+      });
+      if (result.isError) {
+        await showToolOutput("run_eda_prompt", toolResultErrorText(result), true);
+        return;
+      }
+      await showToolOutput("run_eda_prompt", result, false);
     }
-    await showToolOutput(toolName, result, false);
   } catch (e) {
     showOutput(e.message, true);
-  } finally {
-    if (callBtn) callBtn.disabled = !selectedTool;
   }
 };
 
-$("#read-resource").onclick = () => readResourceUri($("#resource-uri").value);
-
-$("#get-prompt").onclick = async () => {
-  if (!selectedPrompt) return;
+$("#preview-prompt").onclick = async () => {
+  if (!selectedWizardEntry) return;
   try {
-    const args = JSON.parse($("#prompt-args").value || "{}");
+    syncPromptArgsFromWizard();
+    const args = collectFormValues();
     showOutput(await api("/api/prompts/get", {
       method: "POST",
-      body: JSON.stringify({ name: selectedPrompt.name, arguments: args }),
-    }));
+      body: JSON.stringify({ name: selectedWizardEntry.name, arguments: args }),
+    }), false, "Prompt preview");
   } catch (e) {
     showOutput(e.message, true);
   }
+};
+
+$("#refresh-prompts").onclick = () => {
+  cachedPromptCatalog = null;
+  cachedNamespaces = null;
+  loadPrompts().catch((e) => showOutput(e.message, true));
 };
 
 $("#clear-output").onclick = () => {
@@ -1142,6 +1933,12 @@ initChatPromptAutocomplete();
 (async function init() {
   try {
     await loadAuthConfig();
+    try {
+      restoreChatUiIfNeeded(authState);
+      restoreEqlTabUiIfNeeded(authState);
+    } catch {
+      /* ignore */
+    }
     initEqlTab();
     bindIpPrefixCatalogOnce();
     loadIpPrefixCatalog().catch(() => {});
@@ -1154,6 +1951,14 @@ initChatPromptAutocomplete();
   }
 })();
 
+window.addEventListener("beforeunload", () => {
+  try {
+    persistChatUi("force");
+  } catch {
+    /* ignore */
+  }
+});
+
 
 
 
@@ -1161,7 +1966,7 @@ function scopeEqlToNamespace(eql, namespace) {
   const query = (eql || "").trim();
   const ns = (namespace || "").trim();
   if (!query || !ns) return query;
-  const safeNs = ns.replace(/"/g, '\"');
+  const safeNs = ns.replace(/"/g, '\\"');
   const clause = `(.namespace.name = "${safeNs}")`;
   if (!/\bwhere\b/i.test(query)) return `${query} where ${clause}`;
   const openParen = query.match(/\bwhere\b\s*\(/i);
@@ -1172,25 +1977,29 @@ function scopeEqlToNamespace(eql, namespace) {
   return `${query} AND ${clause}`;
 }
 
+/** Fill every namespace <select> (Tools tab + EQL tab) from /api/namespaces. */
 async function loadEqlNamespaces(force = false) {
-  const sel = $("#eql-namespace");
-  if (!sel) return [];
-  if (cachedNamespaces?.length && !force) return cachedNamespaces;
-  try {
-    const data = await api("/api/namespaces");
-    cachedNamespaces = data.namespaces || [];
-  } catch {
-    cachedNamespaces = cachedNamespaces || [];
+  const selects = [$("#eql-namespace"), $("#eql-tab-namespace")].filter(Boolean);
+  if (!selects.length) return cachedNamespaces || [];
+  if (!cachedNamespaces?.length || force) {
+    try {
+      const data = await api("/api/namespaces");
+      cachedNamespaces = data.namespaces || [];
+    } catch {
+      cachedNamespaces = cachedNamespaces || [];
+    }
   }
-  const current = sel.value;
-  sel.innerHTML = '<option value="">All namespaces (cluster-wide)</option>';
-  for (const name of cachedNamespaces) {
-    const opt = document.createElement("option");
-    opt.value = name;
-    opt.textContent = name;
-    sel.appendChild(opt);
+  for (const sel of selects) {
+    const current = sel.value;
+    sel.innerHTML = '<option value="">All namespaces (cluster-wide)</option>';
+    for (const name of cachedNamespaces) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      sel.appendChild(opt);
+    }
+    if (current && cachedNamespaces.includes(current)) sel.value = current;
   }
-  if (current && cachedNamespaces.includes(current)) sel.value = current;
   return cachedNamespaces;
 }
 
@@ -1353,7 +2162,8 @@ function buildToolArguments() {
     const eql = ($("#eql-query")?.value || "").trim();
     if (!eql) throw new Error("EQL query is required");
     const namespace = ($("#eql-namespace")?.value || "").trim();
-    return { eql: scopeEqlToNamespace(eql, namespace) };
+    const scoped = scopeEqlToNamespace(eql, namespace);
+    return { eql: scoped, preserve_fields: eqlUserPreserveFields(eql) };
   }
   if (form === "get-eda-resource") {
     const name = ($("#get-cr-name")?.value || "").trim();
@@ -1605,6 +2415,172 @@ $("#panel-copy-txn-id")?.addEventListener("click", async () => {
 let chatHistory = [];
 let workflowPending = null;
 let workflowApplied = null;
+
+/** Persist chat transcript across session expiry / Keycloak re-login (not tokens). */
+const CHAT_PERSIST_KEY = "eda_chat_persist_v1";
+const CHAT_PERSIST_MAX_HTML = 1_500_000; // ~1.5MB safety cap
+const EQL_TAB_PERSIST_KEY = "eda_eql_tab_persist_v1";
+let chatPersistTimer = null;
+
+function chatPersistUserKey(auth) {
+  const a = auth || authState;
+  return (a?.user?.username || a?.user?.preferred_username || "").trim() || "anon";
+}
+
+function schedulePersistChatUi(delayMs = 250) {
+  clearTimeout(chatPersistTimer);
+  chatPersistTimer = setTimeout(() => {
+    try {
+      persistChatUi();
+    } catch (_) {
+      /* ignore quota / private mode */
+    }
+  }, delayMs);
+}
+
+function persistChatUi(reason) {
+  const box = $("#chat-messages");
+  if (!box) return;
+  const html = box.innerHTML || "";
+  // Skip empty / welcome-only saves that would clobber a richer stash during early init
+  const msgCount = Array.isArray(chatHistory) ? chatHistory.length : 0;
+  const hasRealTurns = msgCount > 0 || box.querySelectorAll(".chat-bubble.user, .chat-bubble.data-view, .chat-eql-turn").length > 0;
+  if (!hasRealTurns && reason !== "force") return;
+
+  const safeMessages = (chatHistory || [])
+    .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 20000) }))
+    .slice(-80);
+
+  const payload = {
+    v: 1,
+    savedAt: Date.now(),
+    userKey: chatPersistUserKey(),
+    messages: safeMessages,
+    html: html.length > CHAT_PERSIST_MAX_HTML ? html.slice(0, CHAT_PERSIST_MAX_HTML) : html,
+    // Workflow form state can help continuity; never includes tokens
+    workflowPending: workflowPending || null,
+    workflowApplied: workflowApplied || null,
+  };
+  localStorage.setItem(CHAT_PERSIST_KEY, JSON.stringify(payload));
+  persistEqlTabUi();
+}
+
+function persistEqlTabUi() {
+  const input = $("#eql-tab-input");
+  const results = $("#eql-results");
+  const ns = $("#eql-tab-namespace") || $("#eql-namespace");
+  if (!input && !results) return;
+  const query = (input?.value || "").trim();
+  const resultHtml = results && !results.classList.contains("hidden") ? (results.innerHTML || "") : "";
+  if (!query && !resultHtml) return;
+  const payload = {
+    v: 1,
+    savedAt: Date.now(),
+    userKey: chatPersistUserKey(),
+    query: query.slice(0, 20000),
+    namespace: (ns?.value || "").trim(),
+    resultHtml: resultHtml.length > CHAT_PERSIST_MAX_HTML ? resultHtml.slice(0, CHAT_PERSIST_MAX_HTML) : resultHtml,
+  };
+  try {
+    localStorage.setItem(EQL_TAB_PERSIST_KEY, JSON.stringify(payload));
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function loadPersistedChatPayload() {
+  try {
+    const raw = localStorage.getItem(CHAT_PERSIST_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.v !== 1) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function clearPersistedChatUi() {
+  try {
+    localStorage.removeItem(CHAT_PERSIST_KEY);
+  } catch (_) {
+    /* ignore */
+  }
+  try {
+    localStorage.removeItem(EQL_TAB_PERSIST_KEY);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function restoreChatUiIfNeeded(auth) {
+  const data = loadPersistedChatPayload();
+  if (!data) return false;
+  const current = chatPersistUserKey(auth);
+  // Allow anon→user after re-login, or same user; block different user
+  if (data.userKey && data.userKey !== "anon" && current !== "anon" && data.userKey !== current) {
+    return false;
+  }
+  const box = $("#chat-messages");
+  if (!box) return false;
+  const alreadyHasUserTurns = box.querySelectorAll(".chat-bubble.user").length > 0 || (chatHistory?.length > 0);
+  if (alreadyHasUserTurns) return false;
+
+  if (Array.isArray(data.messages) && data.messages.length) {
+    chatHistory = data.messages
+      .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+      .map((m) => ({ role: m.role, content: String(m.content) }));
+  }
+  if (data.workflowPending !== undefined) workflowPending = data.workflowPending;
+  if (data.workflowApplied !== undefined) workflowApplied = data.workflowApplied;
+  if (typeof data.html === "string" && data.html.trim()) {
+    box.innerHTML = data.html;
+    // Strip ephemeral thinking bubbles left mid-request
+    box.querySelectorAll(".chat-bubble.thinking").forEach((el) => el.remove());
+    box.scrollTop = box.scrollHeight;
+  } else if (chatHistory.length) {
+    // Fallback: rebuild plain transcript
+    box.innerHTML = "";
+    for (const m of chatHistory) {
+      appendChatBubble(m.role, m.content);
+    }
+  }
+  // Re-key stash to current user after successful restore
+  if (current !== "anon" && data.userKey !== current) {
+    schedulePersistChatUi(0);
+  }
+  return true;
+}
+
+function restoreEqlTabUiIfNeeded(auth) {
+  let data;
+  try {
+    data = JSON.parse(localStorage.getItem(EQL_TAB_PERSIST_KEY) || "null");
+  } catch {
+    return false;
+  }
+  if (!data || data.v !== 1) return false;
+  const current = chatPersistUserKey(auth);
+  if (data.userKey && data.userKey !== "anon" && current !== "anon" && data.userKey !== current) {
+    return false;
+  }
+  const input = $("#eql-tab-input");
+  if (input && data.query && !input.value.trim()) {
+    input.value = data.query;
+  }
+  const ns = $("#eql-tab-namespace") || $("#eql-namespace");
+  if (ns && data.namespace != null && data.namespace !== "") {
+    ns.value = data.namespace;
+  }
+  const results = $("#eql-results");
+  if (results && data.resultHtml && results.classList.contains("hidden")) {
+    results.innerHTML = data.resultHtml;
+    results.classList.remove("hidden");
+  }
+  return true;
+}
+
 const FALLBACK_MCP_PROMPTS = [
   { name: "deploy-fabric", description: "Deploy a new EDA Fabric", arguments: [
     { name: "fabric_name", required: true }, { name: "fabric_namespace", required: true },
@@ -1636,6 +2612,18 @@ function mergePromptCatalog(live) {
 async function ensureMcpPrompts() {
   if (cachedMcpPrompts.length) return cachedMcpPrompts;
   try {
+    const wiz = await ensurePromptCatalog().catch(() => null);
+    if (wiz) {
+      const wfEntries = (wiz.diagnostic_workflows || []).map((w) => ({
+        name: w.key || w.name,
+        description: `${w.title || w.name} (WorkflowDefinition: ${w.name})`,
+        arguments: (w.arguments || []).map((a) => ({ ...a, required: !!a.required })),
+        _workflowDefinition: w.name,
+        _source: "workflow-definition",
+      }));
+      cachedMcpPrompts = mergePromptCatalog([...(wiz.mcp_prompts || []), ...wfEntries]);
+      return cachedMcpPrompts;
+    }
     const wf = await api("/api/workflows");
     const live = (wf && wf.prompts) ? wf.prompts : await api("/api/prompts");
     cachedMcpPrompts = mergePromptCatalog(Array.isArray(live) ? live : []);
@@ -1749,24 +2737,25 @@ function getRunCommandState(text, cursor) {
 }
 
 function getPromptRunContext(text, cursor) {
-  const st = getRunCommandState(text, cursor);
-  return st && st.phase === "prompt" ? st : null;
-}
-
-function getPromptArgContext(text, cursor) {
-  const st = getRunCommandState(text, cursor);
-  if (!st || st.phase !== "args" || !st.prompt) return null;
-  let candidates = getRemainingArgCandidates(st);
-  if (st.argPartial) {
-    candidates = candidates.filter((a) => (a.name || "").toLowerCase().startsWith(st.argPartial));
-  }
-  if (!candidates.length) return null;
+  const before = text.slice(0, cursor);
+  const runRe = /(?:^|\s)(run(?:\s+prompt)?)(?=\s|$)/i;
+  const runMatch = before.match(runRe);
+  if (!runMatch) return null;
+  const runToken = runMatch[1];
+  const runStart = before.lastIndexOf(runToken);
+  const afterRun = before.slice(runStart + runToken.length);
+  if (/\s+\w[\w-]*\s*[=:]/.test(afterRun)) return null;
+  const trimmed = afterRun.replace(/^\s+/, "");
+  const partial = (trimmed.split(/\s/)[0] || "");
+  const leading = afterRun.length - trimmed.length;
+  const replaceStart = runStart + runToken.length + leading;
+  const replaceEnd = replaceStart + partial.length;
   return {
-    mode: "arg",
-    promptName: st.promptName,
-    candidates,
-    replaceStart: st.replaceStart,
-    replaceEnd: st.replaceEnd,
+    query: partial.toLowerCase(),
+    replaceStart,
+    replaceEnd,
+    runStart,
+    runToken,
   };
 }
 
@@ -2240,10 +3229,25 @@ function toneForStatus(status) {
   return "neutral";
 }
 
+function serviceComponentIpPrefix(c) {
+  if (c?.ip_prefix && c.ip_prefix !== "—") return c.ip_prefix;
+  const detail = String(c?.detail || "");
+  const m = detail.match(/ip=([^,]+)/);
+  return m ? m[1].trim() : null;
+}
+
 function shouldShowVlanId(c) {
   const t = String(c?.iface_type || c?.type || "").toLowerCase();
   if (t === "loopback" || t === "system") return false;
   return Boolean(c?.vlan_id && c.vlan_id !== "—");
+}
+
+
+function crListHasOperStateChip(item) {
+  return (item?.chips || []).some((c) => {
+    const label = String(c?.label || "").toLowerCase();
+    return label.startsWith("oper") || label.includes("oper state");
+  });
 }
 
 function renderHealthBadge(health) {
@@ -2308,6 +3312,8 @@ const KIND_RESOURCE_TYPE = {
   VirtualNetwork: "virtualnetwork",
   Fabric: "fabric",
   TopoLink: "topolink",
+  RouterInterconnect: "routerinterconnect",
+  BridgeDomainInterconnect: "bridgedomaininterconnect",
 };
 
 function resourceTypeForItem(item, fallbackKind) {
@@ -2339,6 +3345,103 @@ function makeDrillableChip(labelText, item, fallbackKind) {
   return chip;
 }
 
+/** Shared header actions for fabric / service / interconnect cards. */
+function createCardActions({ resourceType, name, onShowDetails }) {
+  const actions = document.createElement("div");
+  actions.className = "card-header-actions";
+  if (!name || name === "—" || !resourceType) return actions;
+
+  const detailBtn = document.createElement("button");
+  detailBtn.type = "button";
+  detailBtn.className = "card-action-btn";
+  detailBtn.title = "Show details";
+  detailBtn.textContent = "Show Details";
+  detailBtn.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (typeof onShowDetails === "function") onShowDetails(detailBtn, ev);
+    else drillDownResource(resourceType, name, detailBtn);
+  });
+  actions.appendChild(detailBtn);
+
+  const crBtn = document.createElement("button");
+  crBtn.type = "button";
+  crBtn.className = "card-action-btn";
+  crBtn.title = "View CR YAML/JSON";
+  crBtn.textContent = "View CR";
+  crBtn.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    viewCrRaw(resourceType, name, crBtn);
+  });
+  actions.appendChild(crBtn);
+  return actions;
+}
+
+function extractCrFromToolResult(result) {
+  if (!result || typeof result !== "object") return null;
+  const sc = result.structuredContent || result;
+  if (sc && typeof sc === "object") {
+    if (Array.isArray(sc.data) && sc.data.length === 1 && sc.data[0]) return sc.data[0];
+    if (sc.kind && (sc.spec != null || sc.metadata)) return sc;
+  }
+  for (const block of result.content || []) {
+    if (!block || block.type !== "text") continue;
+    try {
+      const parsed = JSON.parse(block.text || "");
+      if (parsed?.kind) return parsed;
+      if (Array.isArray(parsed?.data) && parsed.data[0]) return parsed.data[0];
+    } catch {
+      /* ignore non-JSON text blocks */
+    }
+  }
+  return null;
+}
+
+async function viewCrRaw(resourceType, name, anchorEl) {
+  if (!resourceType || !name) return;
+  const card = anchorEl?.closest(".service-card");
+  let panel = card?.querySelector(`.cr-raw-panel[data-resource="${CSS.escape(name)}"]`);
+  if (panel?.dataset.loaded === "true") {
+    panel.classList.toggle("hidden");
+    anchorEl?.classList.toggle("active", !panel.classList.contains("hidden"));
+    return;
+  }
+  if (!panel && card) {
+    panel = document.createElement("div");
+    panel.className = "cr-raw-panel";
+    panel.dataset.resource = name;
+    card.appendChild(panel);
+  }
+  if (!panel) return;
+  panel.classList.remove("hidden");
+  panel.innerHTML = '<div class="inline-detail-loading">Loading CR…</div>';
+  anchorEl?.classList.add("loading");
+  try {
+    const result = await api("/api/tools/call", {
+      method: "POST",
+      body: JSON.stringify({ name: "get_eda_cr", arguments: { resource_type: resourceType, name } }),
+    });
+    if (result?.isError) throw new Error(toolResultErrorText(result));
+    const cr = extractCrFromToolResult(result) || result;
+    panel.innerHTML = "";
+    panel.dataset.loaded = "true";
+    const title = document.createElement("div");
+    title.className = "inline-detail-title";
+    title.textContent = `CR — ${resourceType} / ${name}`;
+    panel.appendChild(title);
+    const pre = document.createElement("pre");
+    pre.className = "cr-raw-json";
+    pre.textContent = JSON.stringify(cr, null, 2);
+    panel.appendChild(pre);
+    anchorEl?.classList.add("active");
+  } catch (err) {
+    panel.innerHTML = `<div class="inline-detail-error">${escapeHtml(err.message || String(err))}</div>`;
+  } finally {
+    anchorEl?.classList.remove("loading");
+  }
+}
+
 async function drillDownResource(resourceType, name, anchorEl) {
   if (!resourceType || !name) return;
   const fabricCard = anchorEl?.closest(".fabric-card");
@@ -2348,7 +3451,8 @@ async function drillDownResource(resourceType, name, anchorEl) {
     if (fabricName) setFabricFocus(fabricRoot, fabricName);
     return drillDownInFabricDrawer(resourceType, name, anchorEl);
   }
-  const host = anchorEl?.closest(".service-chip-list, .cr-list-cards, .service-card-body, .standalone-list")
+  const card = anchorEl?.closest(".service-card");
+  const host = anchorEl?.closest(".service-chip-list, .cr-list-cards, .service-card-body, .standalone-list, .interconnect-card, .service-card")
     || anchorEl?.parentElement;
   let panel = host?.querySelector(`.inline-detail-panel[data-resource="${CSS.escape(name)}"]`);
   if (panel?.dataset.loaded === "true") {
@@ -2360,7 +3464,8 @@ async function drillDownResource(resourceType, name, anchorEl) {
     panel = document.createElement("div");
     panel.className = "inline-detail-panel";
     panel.dataset.resource = name;
-    anchorEl.insertAdjacentElement("afterend", panel);
+    if (card && anchorEl.closest(".card-header-actions")) card.appendChild(panel);
+    else anchorEl.insertAdjacentElement("afterend", panel);
   }
   if (!panel) return;
   panel.classList.remove("hidden");
@@ -3043,35 +4148,111 @@ function renderCrListCards(display) {
   if (!display || display.type !== "cr_list_cards") return null;
   const root = document.createElement("div");
   root.className = "service-cards cr-list-cards drill-host";
-  for (const item of display.cards || []) {
-    const card = document.createElement("article");
-    card.className = "service-card cr-list-card";
-    const header = document.createElement("header");
-    header.className = "resource-detail-header";
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "resource-detail-title-wrap";
-    const title = document.createElement("h4");
-    title.className = "resource-detail-title";
-    title.textContent = item.name || "—";
-    const meta = document.createElement("div");
-    meta.className = "resource-detail-subtitle";
-    meta.textContent = `${item.kind || display.kind || ""} · ${item.namespace || "—"}`;
-    titleWrap.appendChild(title);
-    titleWrap.appendChild(meta);
-    header.appendChild(titleWrap);
-    const badge = renderHealthBadge(item.health);
-    if (badge) header.appendChild(badge);
-    card.appendChild(header);
-    const chips = renderStatusChips(item.chips);
-    if (chips) {
-      chips.className = "status-chip-grid";
-      card.appendChild(chips);
-    }
-    const drillBtn = makeDrillableChip("View detail", item, display.kind);
-    drillBtn.className = "service-chip drillable drill-primary";
-    card.appendChild(drillBtn);
-    root.appendChild(card);
+  root._crListDisplay = display;
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "cr-list-toolbar card-compare-toolbar";
+  const hint = document.createElement("span");
+  hint.className = "card-toolbar-hint";
+  const total = display.total_count || (display.cards || []).length;
+  const shown = display.shown_count || (display.cards || []).length;
+  hint.textContent = display.truncated
+    ? `Showing ${shown} of ${total}. Filter below or show all.`
+    : `${total} resource(s). Filter by name or click View detail.`;
+  toolbar.appendChild(hint);
+  const filterInput = document.createElement("input");
+  filterInput.type = "search";
+  filterInput.className = "cr-list-filter";
+  filterInput.placeholder = "Filter by name…";
+  filterInput.setAttribute("aria-label", "Filter resources by name");
+  toolbar.appendChild(filterInput);
+  if (display.truncated && (display.all_cards || []).length) {
+    const showAllBtn = document.createElement("button");
+    showAllBtn.type = "button";
+    showAllBtn.className = "card-toolbar-btn cr-list-show-all-btn";
+    showAllBtn.textContent = `Show all ${total}`;
+    showAllBtn.addEventListener("click", () => {
+      display.cards = display.all_cards || display.cards;
+      display.truncated = false;
+      display.shown_count = display.cards.length;
+      const parent = root.parentElement;
+      const fresh = renderCrListCards(display);
+      if (parent && fresh) parent.replaceChild(fresh, root);
+    });
+    toolbar.appendChild(showAllBtn);
   }
+  root.appendChild(toolbar);
+
+  const grid = document.createElement("div");
+  grid.className = "cr-list-cards-grid resource-cards-grid";
+  root.appendChild(grid);
+
+  function paintCards(items) {
+    grid.innerHTML = "";
+    for (const item of items) {
+      const card = document.createElement("article");
+      card.className = "service-card cr-list-card";
+      card.dataset.resourceName = (item.name || "").toLowerCase();
+      const header = document.createElement("header");
+      header.className = "resource-detail-header";
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "resource-detail-title-wrap";
+      const title = document.createElement("h4");
+      title.className = "resource-detail-title";
+      title.textContent = item.name || "—";
+      const meta = document.createElement("div");
+      meta.className = "resource-detail-subtitle";
+      meta.textContent = `${item.kind || display.kind || ""} · ${item.namespace || "—"}`;
+      titleWrap.appendChild(title);
+      titleWrap.appendChild(meta);
+      header.appendChild(titleWrap);
+      // Skip header health badge when oper-state is already in status chips.
+      if (!crListHasOperStateChip(item)) {
+        const badge = renderHealthBadge(item.health);
+        if (badge) header.appendChild(badge);
+      }
+      card.appendChild(header);
+      const chips = renderStatusChips(item.chips);
+      if (chips) {
+        chips.className = "status-chip-grid";
+        card.appendChild(chips);
+      }
+      const actions = document.createElement("div");
+      actions.className = "cr-list-card-actions card-header-actions";
+      const resourceType = resourceTypeForItem(item, display.kind);
+      const resName = item.name;
+      if (resourceType && resName && resName !== "—") {
+        actions.appendChild(createCardActions({
+          resourceType,
+          name: resName,
+          onShowDetails: () => drillDownResource(resourceType, resName, actions),
+        }));
+      } else {
+        const drillBtn = makeDrillableChip("View detail", item, display.kind);
+        drillBtn.className = "service-chip drillable drill-primary";
+        actions.appendChild(drillBtn);
+      }
+      card.appendChild(actions);
+      grid.appendChild(card);
+    }
+    if (!items.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted cr-list-empty";
+      empty.textContent = "No names match your filter.";
+      grid.appendChild(empty);
+    }
+  }
+
+  paintCards(display.cards || []);
+  filterInput.addEventListener("input", () => {
+    const q = filterInput.value.trim().toLowerCase();
+    const pool = display.cards || [];
+    if (!q) {
+      paintCards(pool);
+      return;
+    }
+    paintCards(pool.filter((item) => String(item.name || "").toLowerCase().includes(q)));
+  });
   return root;
 }
 
@@ -3124,17 +4305,14 @@ function renderFabricCards(display) {
     const badge = renderHealthBadge(fabric.health);
     if (badge) header.appendChild(badge);
     if (fabric.name && fabric.name !== "—") {
-      const fabBtn = document.createElement("button");
-      fabBtn.type = "button";
-      fabBtn.className = "fabric-drill-title";
-      fabBtn.title = "View fabric detail";
-      fabBtn.textContent = "Detail";
-      fabBtn.onclick = (ev) => {
-        ev.stopPropagation();
-        setFabricFocus(root, fabric.name);
-        drillDownResource("fabric", fabric.name, fabBtn);
-      };
-      header.appendChild(fabBtn);
+      header.appendChild(createCardActions({
+        resourceType: "fabric",
+        name: fabric.name,
+        onShowDetails: (btn) => {
+          setFabricFocus(root, fabric.name);
+          drillDownResource("fabric", fabric.name, btn);
+        },
+      }));
     }
     fullContent.appendChild(header);
     const chips = renderStatusChips(fabric.chips);
@@ -3260,9 +4438,21 @@ function renderServiceCards(display) {
     meta.textContent = `${vnet.namespace || "—"} · ${vnet.profile || "—"}`;
     titleWrap.appendChild(title);
     titleWrap.appendChild(meta);
+    if (vnet.active_nodes?.length) {
+      const nodesMeta = document.createElement("div");
+      nodesMeta.className = "service-card-nodes resource-detail-subtitle";
+      nodesMeta.textContent = `Active on: ${vnet.active_nodes.join(", ")}`;
+      titleWrap.appendChild(nodesMeta);
+    }
     header.appendChild(titleWrap);
     const badge = renderHealthBadge(vnet.health);
     if (badge) header.appendChild(badge);
+    if (vnet.name && vnet.name !== "—") {
+      header.appendChild(createCardActions({
+        resourceType: resourceTypeForItem(vnet, "VirtualNetwork"),
+        name: vnet.name,
+      }));
+    }
     card.appendChild(header);
     const chips = renderStatusChips(vnet.chips);
     if (chips) {
@@ -3290,9 +4480,12 @@ function renderServiceCards(display) {
       list.className = "service-chip-list drill-host";
       items.forEach((c) => {
         const bits = [c.name];
+        const ipPrefix = serviceComponentIpPrefix(c);
+        if (ipPrefix && ipPrefix !== "—") bits.push(ipPrefix);
         if (c.evi && c.evi !== "—") bits.push(`EVI ${c.evi}`);
         if (c.vni && c.vni !== "—") bits.push(`VNI ${c.vni}`);
         if (shouldShowVlanId(c)) bits.push(`VLAN ${c.vlan_id}`);
+        if (c.active_nodes?.length) bits.push(`nodes ${c.active_nodes.join(", ")}`);
         if (c.status && c.status !== "—") bits.push(c.status);
         if (c.evpn_ip_prefix_count) bits.push(`EVPN ${c.evpn_ip_prefix_count} prefix(es)`);
         list.appendChild(makeDrillableChip(bits.join(" · "), c, kind));
@@ -3329,7 +4522,7 @@ function renderServiceCards(display) {
   return root;
 }
 
-function renderDisplayTable(display) {
+function renderDisplayTable(display, rowFlags = null) {
   if (!display || display.type !== "table" || !display.headers?.length) return null;
   const table = document.createElement("table");
   table.className = "chat-table";
@@ -3339,8 +4532,10 @@ function renderDisplayTable(display) {
   thead.appendChild(hr);
   table.appendChild(thead);
   const tbody = document.createElement("tbody");
-  (display.rows || []).forEach((row) => {
+  (display.rows || []).forEach((row, idx) => {
     const tr = document.createElement("tr");
+    const flag = rowFlags?.[idx];
+    if (flag) tr.className = `eql-row-${flag}`;
     row.forEach((cell) => { const td = document.createElement("td"); td.textContent = cell; tr.appendChild(td); });
     tbody.appendChild(tr);
   });
@@ -3509,6 +4704,10 @@ async function _sendChatImpl() {
     let assistantContent = result.reply || "";
     const tables = result.formatted_tables || [];
     for (const d of tables) {
+      if (d?.type === "cr_list_cards" && d.markdown) {
+        assistantContent = d.markdown;
+        break;
+      }
       if (d?.type === "table" && d.rows?.length) {
         const nameCol = d.headers?.findIndex((h) => /^(name|fabric|router|vn|virtualnetwork)$/i.test(h)) ?? 0;
         const names = d.rows.slice(0, 12).map((r) => r[nameCol >= 0 ? nameCol : 0]).filter(Boolean);
@@ -3533,6 +4732,7 @@ async function _sendChatImpl() {
     appendToolTrace(result.tool_trace);
     const out = { reply: result.reply, tables: (result.formatted_tables || []).map((t) => t.title), tools: (result.tool_trace || []).map((t) => t.name) };
     showOutput(out);
+    schedulePersistChatUi();
   } catch (e) {
     thinking?.remove();
     if (e?.name === "AbortError") {
@@ -3628,22 +4828,13 @@ if (!window.__edaMcpChatBound) {
     chatHistory = [];
     workflowPending = null;
     workflowApplied = null;
+    clearPersistedChatUi();
     const box = $("#chat-messages");
     if (box) {
       box.innerHTML = `<div class="chat-bubble assistant"><p>Ask about your EDA cluster, transactions, MCP tools, or external docs. I can call MCP tools and search the web.</p></div>`;
     }
   });
 }
-
-document.querySelectorAll(".tab").forEach((tab) => {
-  const orig = tab.onclick;
-  tab.addEventListener("click", () => {
-    if (tab.dataset.tab === "chat") {
-      loadChatStatus().catch(() => {});
-      ensureMcpPrompts().catch(() => {});
-    }
-  });
-});
 
 
 // --- VirtualNetwork templates UI ---
@@ -3761,6 +4952,7 @@ function vnetFieldsForProfile(schema, profileId, formValues = {}) {
         || (sectionKey === "irb" && ["l2-irb", "l2-irb-routed"].includes(profileId) && f.name === "ipv4_prefix")
         || (sectionKey === "routed_interface" && ["l3-routed-only", "l2-irb-routed"].includes(profileId) && ["interface", "ipv4_prefix"].includes(f.name))
         || (sectionKey === "router" && profileId === "l2-irb-routed" && f.name === "router_id")
+        || (sectionKey === "bridge_domain" && ["l2-only", "l2-irb", "l2-irb-routed"].includes(profileId) && f.name === "bd_name")
       );
       const fieldDef = { ...f, section: sectionKey, required };
       if (vnetFieldVisible(fieldDef, formValues, profileId)) {
@@ -3776,6 +4968,22 @@ function vnetFieldsForProfile(schema, profileId, formValues = {}) {
   });
 }
 
+
+
+function populateNamespaceSelect(select, selectedValue = "", required = true) {
+  select.innerHTML = "";
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = required ? "— select —" : "(none)";
+  select.appendChild(blank);
+  for (const name of cachedNamespaces || []) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    select.appendChild(opt);
+  }
+  if (selectedValue) select.value = selectedValue;
+}
 
 async function loadVnetDropdownOptions(namespace) {
   const ns = (namespace || "").trim();
@@ -3835,9 +5043,15 @@ function renderVnetTemplateForm() {
     const label = document.createElement("label");
     label.className = f.name === "interface_selectors" ? "field-wide" : "";
     const title = VNET_FIELD_LABELS[f.name] || f.name.replace(/_/g, " ");
-    label.innerHTML = `${escapeHtml(title)}${f.required ? " *" : ""}`;
+    label.innerHTML = `${escapeHtml(title)}${f.required ? " <span class=\"required-asterisk\">*</span>" : ""}`;
     const readOnly = f.editable === false;
-    if (f.type === "dropdown") {
+    if (f.type === "namespace" || f.name === "namespace") {
+      const select = document.createElement("select");
+      select.name = f.name;
+      if (readOnly) select.disabled = true;
+      populateNamespaceSelect(select, prev[f.name] || "", f.required);
+      label.appendChild(select);
+    } else if (f.type === "dropdown") {
       const select = document.createElement("select");
       select.name = f.name;
       if (readOnly) select.disabled = true;
@@ -3894,6 +5108,7 @@ function setVnetTemplateResult(text, isError = false) {
 }
 
 async function loadVnetTemplates() {
+  await loadEqlNamespaces();
   const rawSchema = await api("/api/templates/virtualnetwork");
   vnetTemplateSchema = vnetSchemaWithoutHiddenFields(rawSchema);
   if (!selectedVnetProfile && vnetTemplateSchema.profiles?.length) {
@@ -3984,23 +5199,153 @@ let eqlLastResultRows = [];
 let eqlAliasDialogMode = "create";
 
 function eqlRowNode(row) {
-  return row?.[".namespace.node.name"] || row?.node || row?.["node-name"] || "";
+  if (!row || typeof row !== "object") return "";
+  const asName = (v) => (typeof v === "string" && v.trim() ? v.trim() : "");
+  const directKeys = [
+    ".namespace.node.name",
+    ".node.name",
+    "node.name",
+    "node-name",
+    "node_name",
+  ];
+  for (const k of directKeys) {
+    const hit = asName(row[k]);
+    if (hit) return hit;
+  }
+  if (typeof row.node === "string") {
+    const hit = asName(row.node);
+    if (hit) return hit;
+  } else if (row.node && typeof row.node === "object") {
+    const hit = asName(row.node.name) || asName(row.node[".name"]);
+    if (hit) return hit;
+  }
+  for (const [k, v] of Object.entries(row)) {
+    if (!/(^|\.)node\.name$/i.test(k)) continue;
+    const hit = asName(v);
+    if (hit) return hit;
+  }
+  return "";
+}
+
+function eqlDetectPlatform(eqlOrAlias) {
+  if (!eqlOrAlias) return "";
+  if (typeof eqlOrAlias === "object") {
+    const p = String(eqlOrAlias.platform || "").toLowerCase();
+    if (p === "srl" || p === "sros") return p;
+    return eqlDetectPlatform(eqlOrAlias.eql || "");
+  }
+  const eql = String(eqlOrAlias);
+  if (/\.namespace\.node\.srl\b|\.node\.srl\b|\bnode\.srl\b/i.test(eql)) return "srl";
+  if (/\.namespace\.node\.sros\b|\.node\.sros\b|\bnode\.sros\b/i.test(eql)) return "sros";
+  return "";
+}
+
+function eqlNormalizeOs(os) {
+  return String(os || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[_\s]+/g, ".")
+    .replace(/\.+/g, ".");
+}
+
+function eqlOsMatchesPlatform(os, platform) {
+  const p = String(platform || "").toLowerCase().trim();
+  if (!p || p === "any" || p === "normal" || p === "all") return false;
+  const o = eqlNormalizeOs(os);
+  if (!o) return false;
+  if (p === "srl") {
+    // Accept: srl, nokia_srl, srl.nokia.nx, srlinux, SR Linux, etc.
+    return (
+      o === "srl" ||
+      o.startsWith("srl.") ||
+      o.includes("nokia.srl") ||
+      o.includes("srl.nokia") ||
+      /(?:^|\.)srl(?:\.|$)/.test(o) ||
+      o.includes("srlinux") ||
+      /sr\.?linux/.test(o)
+    );
+  }
+  if (p === "sros") {
+    return (
+      o === "sros" ||
+      o.startsWith("sros.") ||
+      o.includes("nokia.sros") ||
+      o.includes("sros.nokia") ||
+      /(?:^|\.)sros(?:\.|$)/.test(o) ||
+      /sr\.?os/.test(o)
+    );
+  }
+  return o.includes(p);
+}
+
+/** Union of platform-applicable + last-result nodes (for bulk checks). */
+function eqlHighlightNodeSet() {
+  const out = new Set(eqlResultNodeSet);
+  for (const n of eqlPlatformNodeSet) out.add(n);
+  return out;
+}
+
+/** CSS classes: platform-match = OS-applicable; from-result = present in last EQL rows. */
+function eqlCompareHighlightClasses(nodeName) {
+  const classes = [];
+  if (eqlPlatformNodeSet.has(nodeName)) classes.push("platform-match");
+  if (eqlResultNodeSet.has(nodeName)) classes.push("from-result");
+  return classes.join(" ");
+}
+
+function syncComparePlatformHighlights(platformHint) {
+  const platform = eqlDetectPlatform(platformHint) || eqlDetectPlatform(eqlCompareContextAlias);
+  eqlPlatformNodeSet = new Set();
+  if (!platform) return;
+  for (const n of eqlManagedNodes) {
+    if (!n?.name) continue;
+    const os = n.os || n.operatingSystem || n.platform || "";
+    if (eqlOsMatchesPlatform(os, platform)) eqlPlatformNodeSet.add(n.name);
+  }
 }
 
 function eqlGuessCompareKey(rows) {
   if (!rows?.length) return "ipv4-prefix";
-  const keys = Object.keys(rows[0] || {});
+  const keys = eqlCollectRowFields(rows);
   const preferred = [
     "ipv4-prefix",
     "ip-prefix",
     ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route.ipv4-prefix",
     ".namespace.node.sros.state.router.ldp.bindings.active.prefixes.ip-prefix",
     "prefix",
+    // EVPN RIB rows have no *-prefix column; identity is the MAC/IP pair.
+    "mac-address",
+    "ip-address",
+    "interfacename",
     "name",
   ];
   for (const k of preferred) if (keys.includes(k)) return k;
-  const hit = keys.find((k) => /prefix|fec|route/i.test(k) && !k.includes(".namespace.node.name"));
-  return hit || keys.find((k) => k !== ".namespace.node.name") || "ipv4-prefix";
+  // Otherwise pick the most distinguishing identifier-like column. Booleans and
+  // scope columns are poor keys (e.g. `backup-route` is true/false everywhere).
+  const skip = /^\.namespace\.(name|node\.name)$/;
+  let best = "";
+  let bestScore = -1;
+  for (const k of keys) {
+    if (skip.test(k)) continue;
+    const values = new Set();
+    let usable = true;
+    for (const row of rows) {
+      const v = row?.[k];
+      if (v === undefined || v === null || v === "") continue;
+      if (typeof v === "boolean" || typeof v === "object") {
+        usable = false;
+        break;
+      }
+      values.add(String(v));
+    }
+    if (!usable || values.size < 2) continue;
+    const score = values.size / rows.length + (/prefix|address|fec|id$/i.test(k) ? 0.5 : 0);
+    if (score > bestScore) {
+      best = k;
+      bestScore = score;
+    }
+  }
+  return best || keys.find((k) => !skip.test(k)) || "ipv4-prefix";
 }
 
 function extractEqlRows(result) {
@@ -4038,7 +5383,7 @@ function renderEqlAliases() {
   const platformFilter = $("#eql-alias-platform")?.value || "all";
   const categoryFilter = $("#eql-alias-category")?.value || "all";
   const platformOrder = ["normal", "srl", "sros", "any"];
-  const categoryOrder = ["routes", "evpn", "ldp", "tunnels", "alarms", "wan", "fabric", "ops", "mpls", "general"];
+  const categoryOrder = ["routes", "evpn", "ldp", "mpls", "tunnels", "vpn", "alarms", "wan", "fabric", "ops", "general"];
   const platLabels = { normal: "Normal", srl: "SRL (SR Linux)", sros: "SROS (SR OS)", any: "Any" };
 
   const byPlat = {};
@@ -4097,6 +5442,12 @@ function renderEqlAliases() {
           b.textContent = "counter";
           chip.appendChild(b);
         }
+        if (a.note_only || /^NOTE:/i.test(a.description || "")) {
+          const b = document.createElement("span");
+          b.className = "eql-alias-badge note";
+          b.textContent = "note";
+          chip.appendChild(b);
+        }
         if (a.cli_only) {
           const b = document.createElement("span");
           b.className = "eql-alias-badge cli";
@@ -4139,7 +5490,7 @@ function renderEqlAliases() {
   }
 }
 
-function applyEqlAlias(alias, runNow) {
+async function applyEqlAlias(alias, runNow) {
   const input = $("#eql-tab-input");
   if (!input || !alias?.eql) return;
   input.value = alias.eql;
@@ -4147,14 +5498,28 @@ function applyEqlAlias(alias, runNow) {
   hideEqlSuggest();
   showOutput({ alias: alias.alias, eql: alias.eql, platform: alias.platform, category: alias.category });
   eqlCompareContextAlias = alias;
+  // Ensure TopoNode inventory is loaded so SRL/SROS platform highlighting covers all capable nodes,
+  // not only nodes that happen to appear in a later result set.
+  if (!eqlManagedNodes.length) {
+    try {
+      await loadManagedCompareNodes();
+    } catch (e) {
+      showOutput(e.message || String(e), true);
+    }
+  } else {
+    syncComparePlatformHighlights(alias);
+    renderCompareNodePicker();
+  }
+  // Gate node selection from the saved entry's `platform` before any run.
+  await refreshComparePlatformGating(alias.eql, alias.platform || "").catch(() => {});
   if (runNow) runEqlTabQuery(alias.eql).catch((e) => showOutput(e.message, true));
 }
 
 function openEqlAliasDialog(existing = null) {
   const dlg = $("#eql-alias-dialog");
   if (!dlg) return;
-  eqlAliasDialogMode = existing ? "edit" : "create";
-  $("#eql-alias-dialog-title").textContent = existing ? "Edit alias" : "Add alias";
+  eqlAliasDialogMode = existing?.id ? "edit" : "create";
+  $("#eql-alias-dialog-title").textContent = existing?.id ? "Edit alias" : "Add alias";
   $("#eql-alias-edit-id").value = existing?.id || "";
   $("#eql-alias-field-alias").value = existing?.alias || "";
   $("#eql-alias-field-title").value = existing?.title || "";
@@ -4284,19 +5649,129 @@ function toggleEqlAliasTrash() {
 
 let eqlManagedNodes = [];
 let eqlResultNodeSet = new Set();
-let eqlCompareSelected = new Set();
+let eqlPlatformNodeSet = new Set();
+let eqlCompareSetA = new Set();
+let eqlCompareSetB = new Set();
 let eqlCompareContextAlias = null;
+/** Server-side platform applicability + equivalents for the current query. */
+let eqlPlatformInfo = null;
+/** Union of field names across the last result rows (drives the key picker). */
+let eqlResultFields = [];
+/** Explicit key fields; empty means "auto" (see resolveCompareKeyFields). */
+let eqlCompareKeyFields = [];
+/** Explicit value fields; empty means "every non-key field". */
+let eqlCompareValueFields = [];
+/** field -> { uniqueness, fill, sample, scalar } over the last result. */
+let eqlCompareFieldStats = new Map();
 
-function populateCompareNodesFromRows(rows) {
-  eqlResultNodeSet = new Set(rows.map(eqlRowNode).filter(Boolean));
-  if (eqlResultNodeSet.size) {
-    for (const n of eqlResultNodeSet) eqlCompareSelected.add(n);
+/** Node-identity columns: they differ between sets by construction, never compare them. */
+const COMPARE_NODE_ID_FIELD = /(^|[.\-_])node[.\-_]?name$/i;
+
+function isCompareNodeIdField(field) {
+  return field === "node" || COMPARE_NODE_ID_FIELD.test(field);
+}
+
+/** Fetch platform applicability for a query; null when unavailable. */
+async function loadEqlPlatformInfo(eql, platformHint = "") {
+  const text = String(eql || "").trim();
+  if (!text) {
+    eqlPlatformInfo = null;
+    return null;
   }
-  if (!$("#eql-compare-key")?.value) {
-    const keyInput = $("#eql-compare-key");
-    if (keyInput) keyInput.placeholder = eqlGuessCompareKey(rows);
+  const qs = new URLSearchParams({ eql: text });
+  if (platformHint) qs.set("platform", platformHint);
+  try {
+    eqlPlatformInfo = await api(`/api/eql/platform-info?${qs.toString()}`);
+  } catch {
+    // Fall back to client-side sniffing so gating degrades instead of breaking.
+    const detected = eqlDetectPlatform(text) || "any";
+    eqlPlatformInfo = {
+      platform: detected,
+      allowed_os: detected === "srl" || detected === "sros" ? [detected] : ["srl", "sros"],
+      reason: "",
+      equivalents: [],
+    };
   }
+  return eqlPlatformInfo;
+}
+
+/** Operating systems that can satisfy the current query. */
+function eqlAllowedOsList() {
+  const allowed = eqlPlatformInfo?.allowed_os;
+  if (Array.isArray(allowed) && allowed.length) return allowed;
+  return ["srl", "sros"];
+}
+
+/**
+ * Why a node cannot be used with the current query ("" = usable).
+ * Nodes with an unknown OS are never blocked — we do not guess.
+ */
+function eqlNodeBlockedReason(node) {
+  const platform = String(eqlPlatformInfo?.platform || "").toLowerCase();
+  if (platform !== "srl" && platform !== "sros") return "";
+  const os = node?.os || node?.operatingSystem || node?.platform || "";
+  if (!os) return "";
+  if (eqlOsMatchesPlatform(os, platform)) return "";
+  const wanted = platform === "srl" ? "SR Linux" : "SR OS";
+  const actual = eqlOsMatchesPlatform(os, "srl") ? "SRL" : eqlOsMatchesPlatform(os, "sros") ? "SROS" : os;
+  return `${wanted}-only query — ${node.name} runs ${actual}`;
+}
+
+function eqlNodeIsBlocked(nodeName) {
+  const node = eqlManagedNodes.find((n) => n?.name === nodeName);
+  if (!node) return false;
+  return !!eqlNodeBlockedReason(node);
+}
+
+/** Drop nodes from Set A/B that the current query can no longer satisfy. */
+function pruneBlockedCompareSelections() {
+  const dropped = [];
+  for (const set of [eqlCompareSetA, eqlCompareSetB]) {
+    for (const name of [...set]) {
+      if (eqlNodeIsBlocked(name)) {
+        set.delete(name);
+        dropped.push(name);
+      }
+    }
+  }
+  return dropped;
+}
+
+async function refreshComparePlatformGating(eql, platformHint = "") {
+  await loadEqlPlatformInfo(eql, platformHint);
+  const dropped = pruneBlockedCompareSelections();
+  syncComparePlatformHighlights(eqlCompareContextAlias || eql);
   renderCompareNodePicker();
+  renderComparePlatformNotice(dropped);
+  // Aliases and equivalent-swaps set the query programmatically, so the
+  // "this path polls" hint has to refresh here rather than on an input event.
+  renderEqlTransportNote();
+}
+
+function populateCompareNodesFromRows(rows, eqlQuery = "") {
+  eqlResultNodeSet = new Set(
+    (rows || []).map(eqlRowNode).filter((n) => typeof n === "string" && n)
+  );
+  eqlResultFields = eqlCollectRowFields(rows);
+  eqlCompareFieldStats = eqlComputeCompareFieldStats(rows);
+  pruneCompareFieldSelections();
+  if (eqlQuery) {
+    const detected = eqlDetectPlatform(eqlQuery);
+    if (detected) {
+      eqlCompareContextAlias = {
+        ...(eqlCompareContextAlias || {}),
+        platform: detected,
+        eql: eqlQuery,
+      };
+    }
+  }
+  syncComparePlatformHighlights(eqlCompareContextAlias || eqlQuery);
+  renderCompareNodePicker();
+  renderCompareKeyFieldPickers();
+  refreshComparePlatformGating(
+    eqlQuery || eqlCompareContextAlias?.eql || "",
+    eqlCompareContextAlias?.platform || ""
+  ).catch(() => {});
 }
 
 async function loadManagedCompareNodes() {
@@ -4310,13 +5785,326 @@ async function loadManagedCompareNodes() {
     eqlManagedNodes = [...eqlResultNodeSet].map((name) => ({ name, os: "", state: "" }));
     showOutput(`TopoNode inventory unavailable (${e.message}); using last-result nodes only.`, true);
   }
+  syncComparePlatformHighlights(eqlCompareContextAlias);
+  // OS data only arrives with the inventory, so re-apply gating once we have it.
+  const dropped = pruneBlockedCompareSelections();
   renderCompareNodePicker();
+  renderComparePlatformNotice(dropped);
 }
 
-function renderCompareNodePicker() {
-  const box = $("#eql-compare-nodes");
+/** Union of keys across result rows, preferring keys that appear most often. */
+function eqlCollectRowFields(rows) {
+  const counts = new Map();
+  for (const row of rows || []) {
+    if (!row || typeof row !== "object") continue;
+    for (const key of Object.keys(row)) {
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+  }
+  return [...counts.keys()].sort((a, b) => {
+    const diff = (counts.get(b) || 0) - (counts.get(a) || 0);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+}
+
+/**
+ * Per-field stats used to rank the key picker. Uniqueness is measured *within a
+ * node* — a diff key has to identify a row on one node, and a column like
+ * `interface` repeats across nodes while still being a perfect key.
+ */
+function eqlComputeCompareFieldStats(rows) {
+  const stats = new Map();
+  const byNode = new Map();
+  for (const row of rows || []) {
+    if (!row || typeof row !== "object") continue;
+    const node = eqlRowNode(row) || "";
+    if (!byNode.has(node)) byNode.set(node, []);
+    byNode.get(node).push(row);
+  }
+  const total = (rows || []).length;
+  for (const field of eqlResultFields) {
+    let filled = 0;
+    let scalar = true;
+    let sample = "";
+    const ratios = [];
+    for (const nodeRows of byNode.values()) {
+      const values = new Set();
+      let counted = 0;
+      for (const row of nodeRows) {
+        const v = row?.[field];
+        if (v === undefined || v === null || v === "") continue;
+        if (typeof v === "object") {
+          scalar = false;
+          continue;
+        }
+        filled += 1;
+        counted += 1;
+        values.add(String(v));
+        if (!sample) sample = String(v);
+      }
+      if (counted) ratios.push(values.size / counted);
+    }
+    const uniqueness = ratios.length ? ratios.reduce((a, b) => a + b, 0) / ratios.length : 0;
+    stats.set(field, {
+      uniqueness,
+      fill: total ? filled / total : 0,
+      sample,
+      scalar,
+    });
+  }
+  return stats;
+}
+
+const COMPARE_KEY_NAME_HINT =
+  /(^|[.\-_])(name|prefix|address|mac|interface|id|index|peer|neighbor|neighbour|vlan|vni|evi|fec|route)([.\-_]|$)/i;
+
+/** Higher is a better row identity. Negative means "unusable as a key". */
+function eqlCompareFieldKeyScore(field) {
+  const st = eqlCompareFieldStats.get(field);
+  if (!st || !st.scalar) return -1;
+  if (isCompareNodeIdField(field)) return -1;
+  return st.uniqueness + st.fill * 0.3 + (COMPARE_KEY_NAME_HINT.test(field) ? 0.4 : 0);
+}
+
+/** Result fields ordered by key suitability, best first. */
+function eqlCompareOrderedFields() {
+  return [...eqlResultFields].sort((a, b) => {
+    const diff = eqlCompareFieldKeyScore(b) - eqlCompareFieldKeyScore(a);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+}
+
+function pruneCompareFieldSelections() {
+  const available = new Set(eqlResultFields);
+  eqlCompareKeyFields = eqlCompareKeyFields.filter((f) => available.has(f));
+  eqlCompareValueFields = eqlCompareValueFields.filter((f) => available.has(f));
+}
+
+/**
+ * Non-blocking notice: platform scope of the query, plus one-click equivalents
+ * from the maintained coverage matrix (normalized preferred when it covers both).
+ */
+function renderComparePlatformNotice(droppedNodes = []) {
+  const box = $("#eql-compare-notice");
   if (!box) return;
+  const info = eqlPlatformInfo;
+  box.innerHTML = "";
+  const platform = String(info?.platform || "").toLowerCase();
+  const equivalents = info?.equivalents || [];
+  const blockedPresent = eqlManagedNodes.some((n) => !!eqlNodeBlockedReason(n));
+  const interesting =
+    (platform === "srl" || platform === "sros") && (blockedPresent || equivalents.length);
+  if (!info || (!interesting && !info.advisory && !droppedNodes.length)) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+
+  const head = document.createElement("div");
+  head.className = "eql-compare-notice-head";
+  const parts = [];
+  if (info.reason) parts.push(info.reason);
+  if (info.function) parts.push(`Function: ${info.function}.`);
+  if (info.advisory) parts.push(info.advisory);
+  if (droppedNodes.length) {
+    parts.push(`Removed from the compare sets: ${droppedNodes.join(", ")}.`);
+  }
+  head.textContent = parts.join(" ");
+  box.appendChild(head);
+
+  if (equivalents.length) {
+    const actions = document.createElement("div");
+    actions.className = "eql-compare-notice-actions";
+    for (const eq of equivalents) {
+      if (!eq.eql) {
+        const span = document.createElement("span");
+        span.className = "eql-compare-notice-cli";
+        span.textContent = eq.label;
+        span.title = eq.note || "";
+        actions.appendChild(span);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "btn secondary eql-compare-equiv" +
+        (eq.kind === "normalized" ? " eql-compare-equiv--normal" : "") +
+        (eq.known_empty ? " eql-compare-equiv--empty" : "");
+      btn.textContent = eq.label;
+      btn.title = `${eq.eql}${eq.note ? "\n\n" + eq.note : ""}`;
+      btn.onclick = () => applyEqlEquivalent(eq);
+      actions.appendChild(btn);
+    }
+    box.appendChild(actions);
+  }
+}
+
+/** Swap the EQL tab query to an equivalent and re-gate the node picker. */
+function applyEqlEquivalent(eq) {
+  const input = $("#eql-tab-input");
+  if (!input || !eq?.eql) return;
+  input.value = eq.eql;
+  input.focus();
+  eqlCompareContextAlias = { platform: eq.platform || "", eql: eq.eql };
+  refreshComparePlatformGating(eq.eql, eq.platform || "").catch(() => {});
+  showOutput(
+    `Query swapped to the ${eq.platform === "normal" ? "normalized" : String(eq.platform || "").toUpperCase()} ` +
+      `equivalent — run it to refresh results.\n${eq.eql}`
+  );
+}
+
+/**
+ * What the next diff would actually use, including the auto fallbacks, so the
+ * picker always previews the real behaviour instead of an empty selection.
+ */
+function compareRolePreview() {
+  const autoKey = !eqlCompareKeyFields.length;
+  const keys = resolveCompareKeyFields(eqlLastResultRows);
+  const autoValues = !eqlCompareValueFields.length;
+  const values = resolveCompareValueFields(keys);
+  return { keys, values: new Set(values), keySet: new Set(keys), autoKey, autoValues };
+}
+
+/** Turn the auto fallbacks into explicit lists so later clicks are WYSIWYG. */
+function materializeCompareRoles() {
+  const preview = compareRolePreview();
+  eqlCompareKeyFields = preview.keys.filter((f) => eqlResultFields.includes(f));
+  eqlCompareValueFields = [...preview.values];
+}
+
+function setCompareFieldRole(field, role) {
+  materializeCompareRoles();
+  eqlCompareKeyFields = eqlCompareKeyFields.filter((f) => f !== field);
+  eqlCompareValueFields = eqlCompareValueFields.filter((f) => f !== field);
+  if (role === "key") eqlCompareKeyFields.push(field);
+  else if (role === "value") eqlCompareValueFields.push(field);
+  renderCompareKeyFieldPickers();
+}
+
+function resetCompareFieldRoles() {
+  eqlCompareKeyFields = [];
+  eqlCompareValueFields = [];
+  const search = $("#eql-compare-field-search");
+  if (search) search.value = "";
+  renderCompareKeyFieldPickers();
+}
+
+/** Toolbar label — the key is the one thing worth seeing without opening the panel. */
+function updateCompareKeySummary() {
+  const label = $("#eql-compare-key-summary");
+  if (!label) return;
+  const { keys, autoKey } = compareRolePreview();
+  const text = keys.length ? keys.join(" + ") : "auto";
+  label.textContent = autoKey && keys.length ? `${text} (auto)` : text;
+  label.title = keys.length
+    ? `Rows are matched on ${keys.join(" + ")}${autoKey ? " (chosen automatically)" : ""}`
+    : "Run a query, then pick the field that identifies a row";
+}
+
+const COMPARE_ROLES = [
+  { id: "off", label: "—", hint: "Ignore this field" },
+  { id: "key", label: "Key", hint: "Use as row identity" },
+  { id: "value", label: "Value", hint: "Compare where keys match" },
+];
+
+function renderCompareKeyFieldPickers() {
+  updateCompareKeySummary();
+  const box = $("#eql-compare-field-roles");
+  const state = $("#eql-compare-keys-state");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!eqlResultFields.length) {
+    const empty = document.createElement("p");
+    empty.className = "eql-compare-empty";
+    empty.textContent = "Run a query to list its fields.";
+    box.appendChild(empty);
+    if (state) state.textContent = "";
+    return;
+  }
+
+  const { keySet, values, autoKey, autoValues } = compareRolePreview();
+  if (state) {
+    state.textContent =
+      `${keySet.size} key field${keySet.size === 1 ? "" : "s"}${autoKey ? " (auto)" : ""}` +
+      ` · ${values.size} compared${autoValues ? " (all non-key)" : ""}`;
+  }
+
+  const filter = ($("#eql-compare-field-search")?.value || "").trim().toLowerCase();
+  const fields = eqlCompareOrderedFields().filter((f) => !filter || f.toLowerCase().includes(filter));
+  if (!fields.length) {
+    const empty = document.createElement("p");
+    empty.className = "eql-compare-empty";
+    empty.textContent = "No field matches that filter.";
+    box.appendChild(empty);
+    return;
+  }
+
+  for (const field of fields) {
+    const role = keySet.has(field) ? "key" : values.has(field) ? "value" : "off";
+    const auto = (role === "key" && autoKey) || (role === "value" && autoValues);
+    const st = eqlCompareFieldStats.get(field);
+
+    const row = document.createElement("div");
+    row.className = `eql-compare-role-row role-${role}${auto ? " is-auto" : ""}`;
+
+    const name = document.createElement("span");
+    name.className = "eql-compare-role-name";
+    name.textContent = field;
+    name.title = field;
+    row.appendChild(name);
+
+    const tags = document.createElement("span");
+    tags.className = "eql-compare-role-tags";
+    if (st && st.scalar && st.uniqueness >= 0.995 && !isCompareNodeIdField(field)) {
+      const tag = document.createElement("span");
+      tag.className = "eql-compare-tag good";
+      tag.textContent = "unique";
+      tag.title = "Never repeats within a node — a strong key";
+      tags.appendChild(tag);
+    } else if (st && st.scalar && st.uniqueness > 0 && st.uniqueness < 0.2) {
+      const tag = document.createElement("span");
+      tag.className = "eql-compare-tag weak";
+      tag.textContent = "repeats";
+      tag.title = "Repeats heavily within a node — a poor key";
+      tags.appendChild(tag);
+    }
+    if (isCompareNodeIdField(field)) {
+      const tag = document.createElement("span");
+      tag.className = "eql-compare-tag weak";
+      tag.textContent = "node id";
+      tag.title = "Identifies the node itself, so it always differs between sets";
+      tags.appendChild(tag);
+    }
+    row.appendChild(tags);
+
+    const sample = document.createElement("span");
+    sample.className = "eql-compare-role-sample";
+    sample.textContent = st?.sample ? st.sample : "";
+    sample.title = st?.sample || "";
+    row.appendChild(sample);
+
+    const toggle = document.createElement("div");
+    toggle.className = "eql-compare-role-toggle";
+    toggle.setAttribute("role", "group");
+    toggle.setAttribute("aria-label", `Role for ${field}`);
+    for (const opt of COMPARE_ROLES) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `eql-compare-role-btn${role === opt.id ? " active" : ""}`;
+      btn.textContent = opt.label;
+      btn.title = opt.hint;
+      btn.setAttribute("aria-pressed", role === opt.id ? "true" : "false");
+      btn.onclick = () => setCompareFieldRole(field, opt.id);
+      toggle.appendChild(btn);
+    }
+    row.appendChild(toggle);
+    box.appendChild(row);
+  }
+}
+
+function eqlCompareCandidateList() {
   const filter = ($("#eql-compare-filter")?.value || "").trim().toLowerCase();
+  const fromResultOnly = !!$("#eql-compare-from-result")?.checked;
   const names = new Map();
   for (const n of eqlManagedNodes) {
     if (!n?.name) continue;
@@ -4326,100 +6114,281 @@ function renderCompareNodePicker() {
     if (!names.has(n)) names.set(n, { name: n, os: "", state: "", fromResult: true });
   }
   let list = [...names.values()].sort((a, b) => a.name.localeCompare(b.name));
+  if (fromResultOnly) {
+    list = list.filter((n) => eqlResultNodeSet.has(n.name));
+  }
   if (filter) {
     list = list.filter(
       (n) => n.name.toLowerCase().includes(filter) || String(n.os || "").toLowerCase().includes(filter)
     );
   }
-
-  box.innerHTML = "";
-  if (!list.length) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "No managed nodes yet — click ↻ nodes or run an EQL query.";
-    box.appendChild(empty);
-    return;
-  }
-  for (const n of list) {
-    const lab = document.createElement("label");
-    if (eqlResultNodeSet.has(n.name)) lab.classList.add("from-result");
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.value = n.name;
-    cb.checked = eqlCompareSelected.has(n.name);
-    cb.addEventListener("change", () => {
-      if (cb.checked) eqlCompareSelected.add(n.name);
-      else eqlCompareSelected.delete(n.name);
-    });
-    lab.appendChild(cb);
-    lab.appendChild(document.createTextNode(n.name));
-    if (n.os) {
-      const os = document.createElement("span");
-      os.className = "node-os";
-      os.textContent = n.os;
-      lab.appendChild(os);
-    }
-    box.appendChild(lab);
-  }
+  return list;
 }
 
-function applyComparePreset() {
-  const preset = $("#eql-compare-preset")?.value || "";
-  const allNames = [...document.querySelectorAll("#eql-compare-nodes input")].map((el) => el.value);
-  if (preset === "clear") {
-    eqlCompareSelected = new Set();
-  } else if (preset === "result") {
-    eqlCompareSelected = new Set(eqlResultNodeSet);
-  } else if (preset === "dc1") {
-    eqlCompareSelected = new Set(["dc-gw-1", "dc-gw-2"]);
-  } else if (preset === "dc2") {
-    eqlCompareSelected = new Set(["dc-gw-3", "dc-gw-4"]);
-  } else if (preset === "dcgw-all") {
-    eqlCompareSelected = new Set(allNames.filter((v) => /^dc-gw-/.test(v)));
-  } else {
+function addToCompareSet(setName, nodeName) {
+  if (!nodeName) return;
+  const node = eqlManagedNodes.find((n) => n?.name === nodeName);
+  const blocked = node ? eqlNodeBlockedReason(node) : "";
+  if (blocked) {
+    showOutput(`${blocked} — not added to Set ${setName.toUpperCase()}.`, true);
     return;
+  }
+  if (setName === "a") {
+    eqlCompareSetA.add(nodeName);
+    eqlCompareSetB.delete(nodeName);
+  } else {
+    eqlCompareSetB.add(nodeName);
+    eqlCompareSetA.delete(nodeName);
   }
   renderCompareNodePicker();
 }
 
-function runEqlCompare() {
+function removeFromCompareSet(setName, nodeName) {
+  if (setName === "a") eqlCompareSetA.delete(nodeName);
+  else eqlCompareSetB.delete(nodeName);
+  renderCompareNodePicker();
+}
+
+function renderCompareSetChips(boxId, setObj, setName) {
+  const box = $(boxId);
+  if (!box) return;
+  box.innerHTML = "";
+  const items = [...setObj].sort();
+  if (!items.length) {
+    const empty = document.createElement("p");
+    empty.className = "eql-compare-empty";
+    empty.textContent = setName === "a" ? "Add baseline node(s)" : "Add peer node(s)";
+    box.appendChild(empty);
+    return;
+  }
+  for (const name of items) {
+    const chip = document.createElement("div");
+    const chipHl = eqlCompareHighlightClasses(name);
+    chip.className = "eql-compare-chip" + (chipHl ? " " + chipHl : "");
+    const label = document.createElement("span");
+    label.className = "chip-name";
+    label.textContent = name;
+    label.title = name;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "chip-rm";
+    rm.textContent = "×";
+    rm.title = "Remove";
+    rm.onclick = () => removeFromCompareSet(setName, name);
+    chip.appendChild(label);
+    chip.appendChild(rm);
+    box.appendChild(chip);
+  }
+}
+
+function renderCompareNodePicker() {
+  const box = $("#eql-compare-candidates");
+  if (!box) return;
+  const list = eqlCompareCandidateList();
+  box.innerHTML = "";
+  if (!list.length) {
+    const empty = document.createElement("p");
+    empty.className = "eql-compare-empty";
+    empty.textContent = eqlResultNodeSet.size && $("#eql-compare-from-result")?.checked
+      ? "No last-result nodes match this search."
+      : "No managed nodes yet — click ↻ nodes or run an EQL query.";
+    box.appendChild(empty);
+  } else {
+    for (const n of list) {
+      const row = document.createElement("div");
+      const rowHl = eqlCompareHighlightClasses(n.name);
+      const blocked = eqlNodeBlockedReason(n);
+      row.className =
+        "eql-compare-cand" + (rowHl ? " " + rowHl : "") + (blocked ? " blocked" : "");
+      if (blocked) {
+        row.title = blocked;
+        row.setAttribute("aria-disabled", "true");
+      } else if (rowHl) {
+        row.title = (eqlPlatformNodeSet.has(n.name) ? "Platform-applicable" : "")
+          + (eqlPlatformNodeSet.has(n.name) && eqlResultNodeSet.has(n.name) ? " · " : "")
+          + (eqlResultNodeSet.has(n.name) ? "In last result" : "");
+      }
+      const name = document.createElement("span");
+      name.className = "cand-name";
+      name.textContent = n.name;
+      name.title = blocked || n.name;
+      row.appendChild(name);
+      if (n.os) {
+        const os = document.createElement("span");
+        os.className = "node-os";
+        os.textContent = n.os;
+        row.appendChild(os);
+      }
+      const inA = eqlCompareSetA.has(n.name);
+      const inB = eqlCompareSetB.has(n.name);
+      const btnA = document.createElement("button");
+      btnA.type = "button";
+      btnA.className = "cand-add";
+      btnA.textContent = "A";
+      btnA.title = blocked || "Add to Set A (baseline)";
+      btnA.disabled = inA || !!blocked;
+      btnA.onclick = () => addToCompareSet("a", n.name);
+      const btnB = document.createElement("button");
+      btnB.type = "button";
+      btnB.className = "cand-add";
+      btnB.textContent = "B";
+      btnB.title = blocked || "Add to Set B (peers)";
+      btnB.disabled = inB || !!blocked;
+      btnB.onclick = () => addToCompareSet("b", n.name);
+      row.appendChild(btnA);
+      row.appendChild(btnB);
+      if (blocked) {
+        const why = document.createElement("span");
+        why.className = "cand-blocked-why";
+        why.textContent = "not applicable";
+        why.title = blocked;
+        row.appendChild(why);
+      }
+      box.appendChild(row);
+    }
+  }
+  renderCompareSetChips("#eql-compare-set-a", eqlCompareSetA, "a");
+  renderCompareSetChips("#eql-compare-set-b", eqlCompareSetB, "b");
+}
+
+/** Identity key field list for the diff (composite keys supported). */
+function resolveCompareKeyFields(rows) {
+  if (eqlCompareKeyFields.length) return [...eqlCompareKeyFields];
+  const guess = eqlGuessCompareKey(rows);
+  return guess ? [guess] : [];
+}
+
+/**
+ * Fields compared once rows match on the key. An empty selection means "every
+ * non-key field", minus node-identity columns which differ between sets by
+ * construction and would otherwise mark every row as changed.
+ */
+function resolveCompareValueFields(keyFields) {
+  const keys = new Set(keyFields);
+  if (eqlCompareValueFields.length) {
+    return eqlCompareValueFields.filter((f) => !keys.has(f));
+  }
+  return eqlResultFields.filter((f) => !keys.has(f) && !isCompareNodeIdField(f));
+}
+
+const COMPARE_KEY_SEP = "\u0001";
+
+/** Composite key for a row; null when every key component is empty. */
+function compositeKeyOf(row, fields) {
+  const parts = fields.map((f) => row?.[f]);
+  if (parts.every((v) => v === undefined || v === null || v === "")) return null;
+  return parts
+    .map((v) => (v === undefined || v === null ? "" : String(v)))
+    .join(COMPARE_KEY_SEP);
+}
+
+/** Readable composite key: "field=value · field=value" (bare value if single). */
+function formatCompositeKey(key, fields) {
+  const parts = String(key).split(COMPARE_KEY_SEP);
+  if (fields.length <= 1) return parts[0] ?? "";
+  return fields.map((f, i) => `${f}=${parts[i] ?? ""}`).join(" · ");
+}
+
+function toggleCompareKeysPanel() {
+  const panel = $("#eql-compare-keys-panel");
+  if (!panel) return;
+  const hidden = panel.classList.toggle("hidden");
+  $("#eql-compare-keys-toggle")?.setAttribute("aria-expanded", hidden ? "false" : "true");
+  if (!hidden) {
+    renderCompareKeyFieldPickers();
+    $("#eql-compare-field-search")?.focus();
+  }
+}
+
+/** True once a diff has actually rendered, so live ticks know there is one to refresh. */
+let eqlCompareHasRun = false;
+let eqlCompareLiveAt = 0;
+
+/**
+ * Keep a rendered diff in step with the live feed. Live can tick sub-second, so
+ * the re-diff is throttled — the point is a diff that tracks reality, not one that
+ * repaints faster than it can be read.
+ */
+function maybeRefreshCompareFromLive() {
+  if (!eqlLiveActive || !eqlCompareHasRun) return;
+  if (!$("#eql-compare-follow-live")?.checked) return;
+  const now = Date.now();
+  if (now - eqlCompareLiveAt < 1000) return;
+  eqlCompareLiveAt = now;
+  runEqlCompare({ live: true });
+}
+
+function clearCompareSets() {
+  eqlCompareSetA = new Set();
+  eqlCompareSetB = new Set();
+  renderCompareNodePicker();
+}
+
+function runEqlCompare({ live = false } = {}) {
   const rows = eqlLastResultRows;
   const panel = $("#eql-compare-results");
   if (!panel) return;
+  const prevScroll = live ? panel.scrollTop : 0;
   if (!rows.length) {
     panel.classList.remove("hidden");
     panel.innerHTML = `<div class="eql-compare-summary">No EQL result yet — run a query / alias first.</div>`;
     return;
   }
-  const selected = [...document.querySelectorAll("#eql-compare-nodes input:checked")].map((el) => el.value);
-  eqlCompareSelected = new Set(selected);
-  if (selected.length < 2) {
+  const sideA = [...eqlCompareSetA];
+  const sideB = [...eqlCompareSetB];
+  if (!sideA.length || !sideB.length) {
     panel.classList.remove("hidden");
-    panel.innerHTML = `<div class="eql-compare-summary">Select at least two nodes to compare.</div>`;
+    panel.innerHTML = `<div class="eql-compare-summary">Add at least one node to Set A and one to Set B.</div>`;
     return;
   }
-  const keyField = ($("#eql-compare-key")?.value || "").trim() || eqlGuessCompareKey(rows);
-  const sets = {};
-  for (const n of selected) sets[n] = new Set();
-  for (const row of rows) {
-    const n = eqlRowNode(row);
-    if (!sets[n]) continue;
-    const key = row[keyField];
-    if (key === undefined || key === null || key === "") continue;
-    sets[n].add(String(key));
-  }
-  const a = selected[0];
-  const b = selected[1];
-  const setA = sets[a] || new Set();
-  const setB = sets[b] || new Set();
-  const onlyA = [...setA].filter((k) => !setB.has(k)).sort();
-  const onlyB = [...setB].filter((k) => !setA.has(k)).sort();
-  const both = [...setA].filter((k) => setB.has(k)).sort();
-  const allKeys = new Set();
-  for (const n of selected) for (const k of sets[n]) allKeys.add(k);
-  const missingByNode = {};
-  for (const n of selected) {
-    missingByNode[n] = [...allKeys].filter((k) => !sets[n].has(k)).sort();
+  eqlCompareHasRun = true;
+  const keyFields = resolveCompareKeyFields(rows);
+  if (!eqlResultFields.length) eqlResultFields = eqlCollectRowFields(rows);
+  const valueFields = resolveCompareValueFields(keyFields);
+  // key -> Map(valueField -> Set of values) per side.
+  const collect = (names) => {
+    const out = new Map();
+    for (const row of rows) {
+      const n = eqlRowNode(row);
+      if (!names.includes(n)) continue;
+      const key = compositeKeyOf(row, keyFields);
+      if (key === null) continue;
+      let vals = out.get(key);
+      if (!vals) {
+        vals = new Map();
+        out.set(key, vals);
+      }
+      for (const f of valueFields) {
+        const v = row?.[f];
+        if (!vals.has(f)) vals.set(f, new Set());
+        vals.get(f).add(v === undefined || v === null ? "" : String(v));
+      }
+    }
+    return out;
+  };
+  const mapA = collect(sideA);
+  const mapB = collect(sideB);
+  const onlyA = [...mapA.keys()].filter((k) => !mapB.has(k)).sort();
+  const onlyB = [...mapB.keys()].filter((k) => !mapA.has(k)).sort();
+  const both = [...mapA.keys()].filter((k) => mapB.has(k)).sort();
+
+  // Split "both" into unchanged vs changed when value fields are selected.
+  const changed = [];
+  const unchanged = [];
+  const setToText = (s) => [...(s || [])].sort().join(" | ");
+  for (const key of both) {
+    if (!valueFields.length) {
+      unchanged.push(key);
+      continue;
+    }
+    const diffs = [];
+    for (const f of valueFields) {
+      const av = setToText(mapA.get(key)?.get(f));
+      const bv = setToText(mapB.get(key)?.get(f));
+      if (av !== bv) diffs.push({ field: f, a: av, b: bv });
+    }
+    if (diffs.length) changed.push({ key, diffs });
+    else unchanged.push(key);
   }
 
   panel.classList.remove("hidden");
@@ -4427,8 +6396,31 @@ function runEqlCompare() {
   const summary = document.createElement("div");
   summary.className = "eql-compare-summary";
   const ctx = eqlCompareContextAlias?.alias ? ` · alias=${eqlCompareContextAlias.alias}` : "";
-  summary.textContent = `Key=${keyField} · ${a} vs ${b}: only-${a}=${onlyA.length}, only-${b}=${onlyB.length}, both=${both.length}` +
-    (selected.length > 2 ? ` · nodes=${selected.join(", ")}` : "") + ctx;
+  const aLabel = sideA.join(", ");
+  const bLabel = sideB.join(", ");
+  const keyLabel = keyFields.join(" + ");
+  const valueLabel = !valueFields.length
+    ? ""
+    : eqlCompareValueFields.length
+      ? ` · values=[${valueFields.join(", ")}]`
+      : ` · values=all ${valueFields.length} non-key fields`;
+  summary.textContent =
+    `Diff A vs B · key=${keyLabel}${valueLabel} · only-A=${onlyA.length}, only-B=${onlyB.length}, ` +
+    `both=${both.length}${valueFields.length ? ` (changed=${changed.length})` : ""}` +
+    ` · A=[${aLabel}] · B=[${bLabel}]` + ctx;
+  if (eqlLiveActive) {
+    const badge = document.createElement("span");
+    badge.className = `eql-compare-live-badge${eqlLiveTransport === "poll" ? " is-poll" : ""}`;
+    badge.textContent =
+      eqlLiveTransport === "poll"
+        ? `polled ${new Date(eqlLiveLastUpdate || Date.now()).toLocaleTimeString()}`
+        : `live ${new Date(eqlLiveLastUpdate || Date.now()).toLocaleTimeString()}`;
+    badge.title =
+      eqlLiveTransport === "poll"
+        ? "This diff re-runs on each poll of the query above"
+        : "This diff re-runs on each live update of the query above";
+    summary.appendChild(badge);
+  }
   panel.appendChild(summary);
 
   function col(title, items, cls) {
@@ -4438,7 +6430,8 @@ function runEqlCompare() {
     const ul = document.createElement("ul");
     for (const it of items.slice(0, 500)) {
       const li = document.createElement("li");
-      li.textContent = it;
+      li.textContent = formatCompositeKey(it, keyFields);
+      li.title = li.textContent;
       ul.appendChild(li);
     }
     if (items.length > 500) {
@@ -4449,14 +6442,45 @@ function runEqlCompare() {
     d.appendChild(ul);
     panel.appendChild(d);
   }
-  col(`Only in ${a}`, onlyA, "only-a");
-  col(`Only in ${b}`, onlyB, "only-b");
-  col("In both", both, "both");
-  if (selected.length > 2) {
-    for (const n of selected) {
-      col(`Missing on ${n}`, missingByNode[n] || [], "only-a");
+  col(`Only in A (${aLabel})`, onlyA, "only-a");
+  col(`Only in B (${bLabel})`, onlyB, "only-b");
+  col(
+    valueFields.length ? "In both — same values" : "In both A and B",
+    unchanged,
+    "both"
+  );
+
+  if (valueFields.length) {
+    const d = document.createElement("div");
+    d.className = "eql-compare-col changed";
+    d.innerHTML = `<h4>In both — values differ (${changed.length})</h4>`;
+    const ul = document.createElement("ul");
+    for (const item of changed.slice(0, 300)) {
+      const li = document.createElement("li");
+      const keyLine = document.createElement("div");
+      keyLine.className = "changed-key";
+      keyLine.textContent = formatCompositeKey(item.key, keyFields);
+      li.appendChild(keyLine);
+      for (const d2 of item.diffs) {
+        const row = document.createElement("div");
+        row.className = "changed-field";
+        row.textContent = `${d2.field}: A=${d2.a || "—"} → B=${d2.b || "—"}`;
+        li.appendChild(row);
+      }
+      ul.appendChild(li);
     }
+    if (changed.length > 300) {
+      const li = document.createElement("li");
+      li.textContent = `… +${changed.length - 300} more`;
+      ul.appendChild(li);
+    }
+    d.appendChild(ul);
+    panel.appendChild(d);
   }
+
+  // Live re-diffs rebuild the panel wholesale; without this the user is thrown back
+  // to the top of the list on every tick.
+  if (live && prevScroll) panel.scrollTop = prevScroll;
 }
 
 function initEqlAliasesAndCompare() {
@@ -4467,11 +6491,27 @@ function initEqlAliasesAndCompare() {
   $("#eql-alias-add")?.addEventListener("click", () => openEqlAliasDialog(null));
   $("#eql-alias-form")?.addEventListener("submit", (ev) => saveEqlAliasFromForm(ev));
   $("#eql-alias-trash-toggle")?.addEventListener("click", () => toggleEqlAliasTrash());
-  $("#eql-compare-preset")?.addEventListener("change", applyComparePreset);
-  $("#eql-compare-run")?.addEventListener("click", runEqlCompare);
+  // Wrapped: the click event object must not be read as the options argument.
+  $("#eql-compare-run")?.addEventListener("click", () => runEqlCompare());
+  $("#eql-compare-follow-live")?.addEventListener("change", () => maybeRefreshCompareFromLive());
   $("#eql-compare-filter")?.addEventListener("input", () => renderCompareNodePicker());
+  $("#eql-compare-from-result")?.addEventListener("change", () => renderCompareNodePicker());
+  $("#eql-compare-keys-toggle")?.addEventListener("click", () => toggleCompareKeysPanel());
+  $("#eql-compare-field-search")?.addEventListener("input", () => renderCompareKeyFieldPickers());
+  $("#eql-compare-keys-reset")?.addEventListener("click", () => resetCompareFieldRoles());
+  $("#eql-compare-clear")?.addEventListener("click", clearCompareSets);
   $("#eql-compare-refresh-nodes")?.addEventListener("click", () => loadManagedCompareNodes().catch((e) => showOutput(e.message, true)));
   $("#eql-tab-namespace")?.addEventListener("change", () => loadManagedCompareNodes().catch(() => {}));
+  // Re-gate on free-form edits so blocking does not wait for a run.
+  $("#eql-tab-input")?.addEventListener("change", (ev) => {
+    const text = ev.target?.value || "";
+    if (!text.trim()) return;
+    eqlCompareContextAlias = { platform: "", eql: text };
+    refreshComparePlatformGating(text).catch(() => {});
+  });
+  $("#eql-tab-input")?.addEventListener("input", () => renderEqlTransportNote());
+  renderEqlTransportNote();
+  renderCompareKeyFieldPickers();
   loadEqlAliases().catch(() => {});
   loadManagedCompareNodes().catch(() => {});
 }
@@ -4622,6 +6662,10 @@ function bindIpPrefixCatalogOnce() {
 }
 
 /* ===== Interconnect cards ===== */
+function interconnectItemKey(item) {
+  return item.compare_key || `${item.kind || "Interconnect"}:${item.namespace || "?"}/${item.name || "?"}`;
+}
+
 function interconnectCompareCounts(item) {
   const summary = item.compare_summary || {};
   const fields = summary.fields || {};
@@ -4633,11 +6677,13 @@ function interconnectCompareCounts(item) {
     encapsulation: fields.encapsulation || item.encapsulation || "—",
     controlPlane: fields.controlPlane || item.controlPlane || "—",
     evi: fields.evi || item.evi || "—",
+    domainId: fields.domainId || item.domainId || "—",
     importTarget: fields.importTarget || item.importTarget || "—",
     exportTarget: fields.exportTarget || item.exportTarget || "—",
     ref: fields.ref || item.ref || "—",
     nodes: fields.nodes || item.nodes || "—",
     nodeSelectors: fields.nodeSelectors || item.nodeSelectors || "—",
+    allowedTunnelTypes: item.allowedTunnelTypes || "—",
   };
 }
 
@@ -4648,28 +6694,30 @@ const INTERCONNECT_DIFF_FIELDS = [
   { key: "encapsulation", label: "Encapsulation" },
   { key: "controlPlane", label: "Control plane" },
   { key: "evi", label: "EVI" },
+  { key: "domainId", label: "Domain ID" },
   { key: "importTarget", label: "Import RT" },
   { key: "exportTarget", label: "Export RT" },
   { key: "ref", label: "Ref" },
   { key: "nodes", label: "Nodes" },
   { key: "nodeSelectors", label: "Node selectors" },
+  { key: "allowedTunnelTypes", label: "Allowed tunnel types" },
 ];
 
-function renderInterconnectComparePanel(items, selectedNames) {
+function renderInterconnectComparePanel(items, selectedKeys) {
   const panel = document.createElement("div");
   panel.className = "card-compare-panel interconnect-compare-panel hidden";
-  const headers = ["Name", "Kind", "Health", "Encap", "EVI", "Import RT", "Export RT", "Ref", "Nodes"];
-  const rows = items.filter((f) => selectedNames.has(f.name)).map((item) => {
+  const headers = ["Name", "Kind", "Health", "Encap", "EVI", "Domain ID", "Import RT", "Export RT", "Ref", "Nodes"];
+  const rows = items.filter((f) => selectedKeys.has(interconnectItemKey(f))).map((item) => {
     const c = interconnectCompareCounts(item);
     const badge = renderHealthBadge(item.health);
-    return [c.name, c.kind, badge || c.health, c.encapsulation, c.evi, c.importTarget, c.exportTarget, c.ref, c.nodes];
+    return [c.name, c.kind, badge || c.health, c.encapsulation, c.evi, c.domainId, c.importTarget, c.exportTarget, c.ref, c.nodes];
   });
   panel.appendChild(renderCompareTable(headers, rows));
   return panel;
 }
 
-function renderInterconnectDiffPanel(items, selectedNames) {
-  const selected = items.filter((f) => selectedNames.has(f.name));
+function renderInterconnectDiffPanel(items, selectedKeys) {
+  const selected = items.filter((f) => selectedKeys.has(interconnectItemKey(f)));
   const wrap = document.createElement("div");
   wrap.className = "card-diff-panel-wrap hidden";
   wrap.appendChild(renderDiffPanel(INTERCONNECT_DIFF_FIELDS, selected, interconnectCompareCounts));
@@ -4682,12 +6730,11 @@ function refreshInterconnectComparePanel(root) {
   const oldCompare = root.querySelector(".interconnect-compare-panel");
   if (!oldCompare) return;
   const panel = renderInterconnectComparePanel(items, state.compare);
+  panel.classList.toggle("hidden", !state.compareView || state.compare.size < 2);
   oldCompare.replaceWith(panel);
-  const oldDiff = root.querySelector(".card-diff-panel-wrap");
-  if (oldDiff) {
-    const diff = renderInterconnectDiffPanel(items, state.compare);
-    oldDiff.replaceWith(diff);
-  }
+  const diffPanel = renderInterconnectDiffPanel(items, state.compare);
+  diffPanel.classList.toggle("hidden", !state.compareView || !state.diffView || state.compare.size < 2);
+  mountDiffPanel(root, diffPanel, ".interconnect-compare-panel");
 }
 
 function applyInterconnectCardLayout(root) {
@@ -4695,7 +6742,7 @@ function applyInterconnectCardLayout(root) {
     classPrefix: "interconnect",
     rootClass: "interconnect-cards",
     cardSelector: ".interconnect-card",
-    itemKeyAttr: "data-interconnect-name",
+    itemKeyAttr: "data-interconnect-key",
     refreshComparePanel: refreshInterconnectComparePanel,
   });
 }
@@ -4707,6 +6754,7 @@ function renderInterconnectMeta(item) {
     ["Encap", item.encapsulation],
     ["Control", item.controlPlane],
     ["EVI", item.evi],
+    ["Domain ID", item.domainId],
     ["Import RT", item.importTarget],
     ["Export RT", item.exportTarget],
     [item.ref_kind || "Ref", item.ref],
@@ -4750,6 +6798,11 @@ function renderInterconnectCards(display) {
       const state = getCardCompareState(root);
       state.diffView = !state.diffView;
       applyInterconnectCardLayout(root);
+      if (state.diffView) {
+        requestAnimationFrame(() => {
+          root.querySelector(".card-diff-panel-wrap:not(.hidden)")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      }
     },
   }));
   root.appendChild(renderInterconnectComparePanel(items, new Set()));
@@ -4757,13 +6810,15 @@ function renderInterconnectCards(display) {
   const grid = document.createElement("div");
   grid.className = "interconnect-cards-grid resource-cards-grid service-cards-grid";
   for (const item of items) {
+    const itemKey = interconnectItemKey(item);
     const card = document.createElement("article");
     card.className = "service-card interconnect-card";
     card.dataset.interconnectName = item.name || "";
+    card.dataset.interconnectKey = itemKey;
     card.dataset.family = item.family || "";
     const header = document.createElement("header");
     header.className = "resource-detail-header";
-    header.appendChild(createCompareCheckbox(root, item.name, {
+    header.appendChild(createCompareCheckbox(root, itemKey, {
       classPrefix: "interconnect",
       onChange: () => applyInterconnectCardLayout(root),
     }));
@@ -4778,20 +6833,46 @@ function renderInterconnectCards(display) {
     titleWrap.appendChild(title);
     titleWrap.appendChild(meta);
     header.appendChild(titleWrap);
-    const badge = renderHealthBadge(item.health);
-    if (badge) header.appendChild(badge);
+    // No header health badge on DCI — oper-state is already in the card body/chips.
+    if (item.name && item.name !== "—") {
+      header.appendChild(createCardActions({
+        resourceType: item.resource_type || resourceTypeForItem(item, item.kind),
+        name: item.name,
+      }));
+    }
     card.appendChild(header);
     const chips = renderStatusChips(item.chips);
     if (chips) {
       chips.className = "status-chip-grid";
       card.appendChild(chips);
     }
-    card.appendChild(renderInterconnectMeta(item));
-    if (item.name) {
-      const drill = makeDrillableChip("View CR", item, item.kind || item.resource_type);
-      drill.className = "service-chip drillable drill-primary";
-      card.appendChild(drill);
+    const body = document.createElement("div");
+    body.className = "service-card-body interconnect-card-body";
+    body.appendChild(renderInterconnectMeta(item));
+    const byKind = {};
+    for (const c of item.components || []) {
+      const k = c.kind || "Other";
+      if (!byKind[k]) byKind[k] = [];
+      byKind[k].push(c);
     }
+    for (const [kind, comps] of Object.entries(byKind)) {
+      const list = document.createElement("div");
+      list.className = "service-chip-list drill-host";
+      comps.forEach((c) => {
+        const bits = [c.name];
+        if (c.detail && c.detail !== "—") bits.push(c.detail);
+        if (c.status && c.status !== "—") bits.push(c.status);
+        const chipItem = {
+          ...c,
+          name: item.name,
+          resource_type: item.resource_type,
+          kind: item.kind,
+        };
+        list.appendChild(makeDrillableChip(bits.join(" · "), chipItem, item.kind));
+      });
+      body.appendChild(createCollapsibleSection(kind, comps.length, list, { open: false }));
+    }
+    card.appendChild(body);
     grid.appendChild(card);
   }
   root.appendChild(grid);

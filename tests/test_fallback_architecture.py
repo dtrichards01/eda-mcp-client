@@ -46,7 +46,17 @@ def test_intentional_workflow_not_general_chat():
 
 
 def test_confirm_is_intentional_workflow():
-    assert is_intentional_workflow_query("confirm")
+    prior = [
+        {"role": "user", "content": "run create-fabric fabric_name=test, fabric_namespace=eda"},
+        {
+            "role": "assistant",
+            "content": "Dry-run submitted. Reply **confirm** to apply (dryRun=false).",
+        },
+    ]
+    # A bare "confirm" with nothing pending is ordinary chat, not a workflow.
+    assert is_intentional_workflow_query("confirm", prior)
+    assert not is_intentional_workflow_query("confirm", [])
+    assert not should_route_general_chat("confirm", prior, [])
 
 
 def test_transaction_validation_error_detection():

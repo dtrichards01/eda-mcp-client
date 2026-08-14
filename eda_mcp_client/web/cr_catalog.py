@@ -93,7 +93,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="core_eda_nokia_com",
         version="v1",
         kind="topolink",
-        aliases=('topolink', 'topo link', 'topo-link', 'topolinks', 'topo links'),
+        aliases=('topolink', 'topo link', 'topo-link', 'topolinks', 'topo links', 'link', 'links'),
     ),
     CRDefinition(
         key="topolinkstate",
@@ -1451,7 +1451,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         key="egresspolicy",
         label="EgressPolicy",
         group="qos_eda_nokia_com",
-        version="v1",
+        version="v2",
         kind="egresspolicy",
         aliases=('egress policy', 'egress policys', 'egresspolicy'),
     ),
@@ -1555,7 +1555,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         key="ingresspolicy",
         label="IngressPolicy",
         group="qos_eda_nokia_com",
-        version="v1",
+        version="v2",
         kind="ingresspolicy",
         aliases=('ingress policy', 'ingress policys', 'ingresspolicy'),
     ),
@@ -2074,8 +2074,10 @@ def resolve_cr(resource_type: str | None) -> CRDefinition | None:
 
 _FILTER_VERB_RE = re.compile(r"\bfilter\s+(?:to|by|for)\b", re.I)
 
+_LINK_LIST_RE = re.compile(r"\b(?:show|list|get|display)(?:\s+me)?\s+links?\b", re.I)
+
 _LIST_RE = re.compile(
-    r"\b(list|show|display|get|fetch|all|every)\b",
+    r"\b(list|show|display|get|fetch|all|every|how)\b",
     re.I,
 )
 
@@ -2113,10 +2115,25 @@ def _is_list_query(query: str) -> bool:
     return False
 
 
+def match_topolink_list_query(query: str) -> CRDefinition | None:
+    """Bare show link(s) -> TopoLink list."""
+    if not query or not _is_list_query(query):
+        return None
+    q = query.lower()
+    if any(x in q for x in ("sim", "inter", "interswitch", "interconnect")):
+        return None
+    if _LINK_LIST_RE.search(q):
+        return CR_BY_KEY["topolink"]
+    return None
+
+
 def match_cr_from_query(query: str) -> CRDefinition | None:
     """Pick the best CR type for a natural-language list/show query."""
     if not query or not _is_list_query(query):
         return None
+    direct = match_topolink_list_query(query)
+    if direct:
+        return direct
     q = query.lower()
     if "workflow" in q and "definition" not in q and not any(x in q for x in ("instance", "instances")):
         return None
@@ -2125,6 +2142,10 @@ def match_cr_from_query(query: str) -> CRDefinition | None:
         for alias in cr.aliases:
             a = alias.lower()
             if a not in q:
+                continue
+            if a in ("link", "links") and not re.search(rf"\b{re.escape(a)}\b", q):
+                continue
+            if a in ("link", "links") and any(x in q for x in ("sim", "inter", "interswitch", "interconnect")):
                 continue
             if a in ("node", "nodes") and any(
                 x in q for x in ("default", "interface", "topolink", "topo link")

@@ -1,0 +1,57 @@
+apiVersion: ai.core.eda.nokia.com/v1
+kind: MCPPromptTemplate
+metadata:
+  name: islping
+  namespace: eda-system
+spec:
+  title: ISL Ping
+  description: >
+    Ping across inter-switch links in a fabric.
+    Starts WorkflowDefinition via start_workflow (dry-run first).
+  arguments:
+    - name: namespace
+      title: Namespace
+      description: EDA namespace
+      required: true
+    - name: fabric
+      title: Fabric
+      description: Fabric name
+      required: true
+    - name: address_family
+      title: Address family
+      description: 1=IPv4, 2=IPv6, 3=Dual stack (default 3)
+      required: false
+    - name: count
+      title: Count
+      description: Number of pings (default 1)
+      required: false
+    - name: inter_switch_links
+      title: Inter-switch links
+      description: Comma-separated ISL names (empty = all)
+      required: false
+    - name: timeout
+      title: Timeout
+      description: Timeout in seconds (default 5)
+      required: false
+    - name: name
+      title: Instance name
+      description: Optional ??? auto-generated if omitted
+      required: false
+  content:
+    - type: text
+      text:
+        template: |
+          You are a network automation assistant. Run the **ISL Ping** diagnostic
+          workflow on Nokia EDA using the `start_workflow` tool (dry-run first).
+
+          Workflow key: `islping` ??? resolve the cluster WorkflowDefinition
+          name via list_eda_resources(resource_type=workflowdefinition).
+
+          Map user inputs to the workflow input CR:
+          - metadata.namespace = {{namespace}}
+          - metadata.name = {{name}} (generate if empty)
+          - Address family: {{address_family}} (1=IPv4, 2=IPv6, 3=Dual)\n  - Count: {{count}}\n  - Inter-switch links: {{inter_switch_links}}\n  - Timeout: {{timeout}}s\n
+          Steps:
+          1. Call start_workflow with dry_run=true and complete arguments.
+          2. Summarize the dry-run transaction; ask user to confirm.
+          3. Call start_workflow with dry_run=false after confirmation.

@@ -18,9 +18,13 @@ def test_ip_prefix_suggestions_are_complete_eql():
     assert items
     assert len(items) <= 4
     for item in items:
-        assert " fields " in item["eql"]
-        assert item["tool"] == "query_eda_view"
-        assert item["arguments"]["view"]
+        assert item["eql"].startswith(".namespace.")
+        # Curated views run through query_eda_view; normalized paths run as raw EQL.
+        if item["tool"] == "query_eda_view":
+            assert item["arguments"]["view"]
+        else:
+            assert item["tool"] == "run_eda_eql"
+            assert item["arguments"]["eql"] == item["eql"]
 
 
 def test_underlay_suggestions_not_all_evpn_types():

@@ -26,6 +26,16 @@ ALLOCATION_POOL_SHORTCUTS: dict[str, str] = {
 
 _FOR_STOPWORDS = frozenset({"this", "it", "that", "service", "services", "them", "one"})
 
+_RESOURCE_NAME_PREFIXES = ("bd-", "router-", "vnet-", "fabric-", "pod-", "rtr-")
+
+_EQL_FULL_OUTPUT_RE = re.compile(
+    r"(?:ip-prefix-route|mac-ip-route|ethernet-ad-route|imet-route|ethernet-segment-route"
+    r"|bgp-rib\.afi-safi\.evpn|route-table\.(?:unicast\.)?ipv4(?:-unicast)?\.route"
+    r"|service\.vprn\.route-table)",
+    re.I,
+)
+_EQL_FIELDS_RE = re.compile(r"\s+fields\s*\[[^\]]*\]", re.I)
+
 SRL_NETWORK_INSTANCE_NAME = ".namespace.node.srl.network-instance.name"
 SRL_NODE_NAME = ".namespace.node.name"
 
@@ -45,6 +55,7 @@ class QueryFilters:
     mac_address: str | None = None
     prefix: str | None = None
     cleared: str | None = None
+    fabric: str | None = None
 
     def to_dict(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -62,6 +73,8 @@ class QueryFilters:
             out["prefix"] = self.prefix
         if self.cleared:
             out["cleared"] = self.cleared
+        if self.fabric:
+            out["fabric"] = self.fabric
         return out
 
     @classmethod
@@ -76,6 +89,7 @@ class QueryFilters:
             mac_address=data.get("mac_address") or None,
             prefix=data.get("prefix") or None,
             cleared=data.get("cleared") or None,
+            fabric=data.get("fabric") or None,
         )
 
 
@@ -192,21 +206,101 @@ def parse_prefix_from_messages(messages: list[dict] | None) -> tuple[str, str] |
 
 
 
+
+def _is_resource_name_token(candidate: str) -> bool:
+    """True when for/on token names a CR/allocation, not a TopoNode."""
+    lower = (candidate or "").strip().lower()
+    if not lower or lower in _FOR_STOPWORDS:
+        return True
+    if lower.endswith("-pool"):
+        return True
+    return lower.startswith(_RESOURCE_NAME_PREFIXES)
+
+
+def _parse_for_on_node(query: str, current_name: str | None) -> tuple[str | None, str | None]:
+    """Extract node from show/list for|on <node> when token is not a resource name."""
+    q = query or ""
+    name = current_name
+    node: str | None = None
+    for prep in ("for", "on"):
+        m = re.search(rf"\b{prep}\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", q, re.I)
+        if not m:
+            continue
+        cand = m.group(1)
+        if _is_resource_name_token(cand):
+            continue
+        node = cand
+        if name and name.lower() == cand.lower():
+            name = None
+        break
+    return node, name
+
+
+def strip_eql_fields(eql: str) -> str:
+    """Remove fields [...] projection from an EQL string."""
+    return _EQL_FIELDS_RE.sub("", (eql or "").strip()).strip()
+
+
+def eql_prefers_full_output(eql: str) -> bool:
+    """Paths where EDA UI shows all columns ??? run path-only, not fields [...]."""
+    q = (eql or "").strip()
+    if not q:
+        return False
+    return bool(_EQL_FULL_OUTPUT_RE.search(q))
+
+
+def prepare_eql_for_execution(eql: str, *, preserve_fields: bool = False) -> str:
+    """Strip fields projection so results match native EDA viewer width.
+
+    Automated paths (views, aliases, chat shortcuts) omit fields so EDA returns all
+    columns. Set preserve_fields=True when the user explicitly typed fields [...]
+    in the EQL tab or Tools eql form.
+    """
+    q = (eql or "").strip()
+    if not q or preserve_fields:
+        return q
+    if "fields [" not in q.lower():
+        return q
+    return strip_eql_fields(q)
+
+
+
+_TOPOLINK_QUERY_RE = re.compile(r"\b(?:topo[- ]?)?links?\b", re.I)
+
+
+def _is_topolink_query(query: str) -> bool:
+    return bool(_TOPOLINK_QUERY_RE.search(query or ""))
+
+
+def _parse_fabric_scope(query: str) -> str | None:
+    """Extract fabric name from for|in <fabric> on topolink-style queries."""
+    q = query or ""
+    for prep in ("for", "in"):
+        m = re.search(rf"\b{prep}\s+(?:fabric\s+)?([a-zA-Z][a-zA-Z0-9_.-]+)\b", q, re.I)
+        if not m:
+            continue
+        cand = m.group(1)
+        if cand.lower() in _FOR_STOPWORDS:
+            continue
+        return cand
+    return None
+
+
 def parse_query_filters(query: str) -> QueryFilters:
     q = (query or "").strip()
     ql = q.lower()
     name: str | None = None
     pool: str | None = None
 
-    for p in _KNOWN_POOLS:
-        if p in ql:
-            pool = p
-            break
+    m = _ALLOCATION_POOL_RE.search(q)
+    if m:
+        pool = m.group(1)
 
     if not pool:
-        m = _ALLOCATION_POOL_RE.search(q)
-        if m:
-            pool = m.group(1)
+        for p in _KNOWN_POOLS:
+            if p in ql:
+                pool = p
+                break
 
     for pat in _NAME_PATTERNS:
         m = pat.search(q)
@@ -236,6 +330,7 @@ def parse_query_filters(query: str) -> QueryFilters:
         network_instance = name
 
     cleared: str | None = None
+    fabric: str | None = None
     if re.search(r"\b(?:active|uncleared|open)\s+alarms?\b", ql):
         cleared = "false"
     elif re.search(r"\b(?:cleared|all)\s+alarms?\b", ql):
@@ -247,6 +342,20 @@ def parse_query_filters(query: str) -> QueryFilters:
     prefix_info = parse_ip_prefix(q)
     prefix = prefix_info[0] if prefix_info else None
 
+    if not node:
+        parsed_node, name = _parse_for_on_node(q, name)
+        if parsed_node:
+            node = parsed_node
+
+    fabric: str | None = None
+    if _is_topolink_query(q):
+        fabric = _parse_fabric_scope(q)
+        if fabric:
+            if name and name.lower() == fabric.lower():
+                name = None
+            if node and node.lower() == fabric.lower():
+                node = None
+
     return QueryFilters(
         name=name,
         pool=pool,
@@ -255,6 +364,7 @@ def parse_query_filters(query: str) -> QueryFilters:
         mac_address=mac_address,
         prefix=prefix,
         cleared=cleared,
+        fabric=fabric,
     )
 
 

@@ -216,10 +216,39 @@ def _strip_list_all_prefix(remainder: str) -> str:
     return _LIST_ALL_PREFIX_RE.sub("", (remainder or "").strip())
 
 
+
+
+
+
+def _is_resource_list_for_node(query: str) -> bool:
+    """True when query lists a CR type scoped to a topo node (interfaces for leaf-1)."""
+    if not query:
+        return False
+    filters = parse_query_filters(query)
+    if not filters.node:
+        return False
+    if _match_cr_token(query):
+        return True
+    return match_cr_from_query(query) is not None
+
+def _list_resource_args(query: str, cr_key: str) -> dict[str, Any]:
+    """Build list_eda_resources arguments including optional filters."""
+    filters = parse_query_filters(query)
+    args: dict[str, Any] = {"resource_type": cr_key}
+    if filters.node:
+        args["node"] = filters.node
+    if filters.name:
+        args["name"] = filters.name
+    if filters.fabric:
+        args["fabric"] = filters.fabric
+    if _is_list_all_query(query):
+        args["show_all"] = True
+    return args
+
 def _is_list_all_query(query: str) -> bool:
     """True for show/list/get all <resource> style queries."""
     return bool(re.search(
-        r"\b(?:list|show|display|get|fetch)\s+(?:all|every)\s+\S",
+        r"\b(?:list|show|display|get|fetch|how)(?:\s+me)?\s+(?:all|every)\s+\S",
         (query or "").strip(),
         re.I,
     ))
@@ -234,7 +263,7 @@ def _normalize_list_remainder(remainder: str) -> str:
 
 def _list_remainder(query: str) -> str | None:
     """Text after list/show verb, e.g. 'vnets' from 'show vnets'."""
-    m = re.search(r"\b(?:list|show|display|get|fetch|all|every)\s+(.+)$", (query or "").strip(), re.I)
+    m = re.search(r"\b(?:list|show|display|get|fetch|all|every|how)\s+(.+)$", (query or "").strip(), re.I)
     if not m:
         return None
     return _normalize_list_remainder(m.group(1))
@@ -291,6 +320,8 @@ def _is_cr_type_name(name: str) -> bool:
 
 def _extract_detail_name(query: str) -> str | None:
     """Pull instance name from detail-style phrasing."""
+    if _is_resource_list_for_node(query):
+        return None
     skip = {"detail", "details", "for", "show", "the", "a", "an", "me", "all", "every"}
     for pat in _DETAIL_NAME_PATTERNS:
         m = pat.search(query or "")
@@ -465,6 +496,8 @@ def plan_detail_query(query: str) -> PrefetchPlan | None:
         return None
     # EQL field views take precedence
     if match_eql_plans_from_query(query):
+        return None
+    if _is_resource_list_for_node(query):
         return None
     cr = _match_cr_token(query)
     if not cr:
@@ -745,6 +778,8 @@ def plan_services_overview(query: str, prior_messages: list[dict] | None = None)
     )
 
     q = query or ""
+    if _is_resource_list_for_node(q):
+        return None
     if is_services_overview_query(q):
         filters = parse_services_overview_filters(q)
         return PrefetchPlan(tool_calls=[{
@@ -835,6 +870,30 @@ def plan_service_field_followup(query: str, prior_messages: list[dict] | None) -
     return None
 
 
+
+
+def plan_list_with_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
+    """Follow-up: show interfaces → for leaf-1 (reuse prior CR list type)."""
+    from eda_mcp_client.web.resource_context import (
+        is_node_only_followup,
+        list_cr_from_conversation,
+        node_from_followup,
+    )
+
+    q = (query or "").strip()
+    if not is_node_only_followup(q):
+        return None
+    cr = list_cr_from_conversation(prior_messages)
+    if not cr:
+        return None
+    node = node_from_followup(q)
+    if not node:
+        return None
+    return PrefetchPlan(tool_calls=[{
+        "id": f"auto-{cr.key}-node",
+        "name": "list_eda_resources",
+        "arguments": {"resource_type": cr.key, "node": node},
+    }])
 
 def plan_cr_detail_from_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
     from eda_mcp_client.web.cr_detail import plan_cr_detail_from_context as _plan
@@ -972,12 +1031,14 @@ def should_route_general_chat(
         return False
     if is_intentional_workflow_query(query, prior_messages):
         return False
-    # No direct EDA intent in the query itself — general chat even if prior context misfired
-    if not is_eda_query(query, None):
-        return True
     if prefetch_calls:
         return False
-    return not is_eda_query(query, prior_messages)
+    # Contextual EDA follow-ups (show interfaces → for leaf-1) need prior messages.
+    if is_eda_query(query, prior_messages):
+        return False
+    if not is_eda_query(query, None):
+        return True
+    return False
 
 
 _EDA_KEYWORD_RE = re.compile(
@@ -1120,11 +1181,16 @@ def is_eda_query(query: str, prior_messages: list[dict] | None = None) -> bool:
         or plan_oper_state_followup_from_context(qn, prior_messages)
         or plan_detail_with_context(qn, prior_messages)
         or plan_combine_from_context(qn, prior_messages)
+        or plan_list_with_context(qn, prior_messages)
     ):
         return True
 
     ql = qn.lower()
     if ql.startswith(".namespace"):
+        return True
+    from eda_mcp_client.web.cli_eql_mapper import is_cli_to_eql_query
+
+    if is_cli_to_eql_query(qn):
         return True
     if "transaction" in ql and any(w in ql for w in ("list", "show", "recent", "failed", "all")):
         return True
@@ -1174,12 +1240,26 @@ def _prefetch_plan_to_calls(plan: PrefetchPlan, query: str) -> list[dict[str, An
 
 def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> list[dict]:
     """Run context-aware planners; always return a list of tool call dicts."""
+    from eda_mcp_client.web.cli_eql_mapper import plan_cli_to_eql
     from eda_mcp_client.web.prompt_tools import normalize_run_query, plan_prompt_prefetch
-    from eda_mcp_client.web.workflow_executor import parse_transaction_undo_command
+    from eda_mcp_client.web.workflow_executor import (
+        find_pending_workflow_from_messages,
+        is_workflow_confirm_query,
+        parse_transaction_undo_command,
+    )
 
     query = normalize_run_query(query)
     if parse_transaction_undo_command((query or "").strip()):
         return []
+    # A bare "confirm" answering a pending workflow is an answer, not a lookup.
+    if is_workflow_confirm_query(query) and find_pending_workflow_from_messages(
+        prior_messages or []
+    ):
+        return []
+    # CLI → EQL conversion is deterministic and must win over generic "show …" planners.
+    cli_calls = plan_cli_to_eql(query)
+    if cli_calls:
+        return cli_calls
     prompt_calls = plan_prompt_prefetch(query)
     if prompt_calls:
         return prompt_calls
@@ -1192,6 +1272,7 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
         lambda: plan_allocation_followup_from_context(query, prior_messages),
         lambda: plan_oper_state_followup_from_context(query, prior_messages),
         lambda: plan_combine_from_context(query, prior_messages),
+        lambda: plan_list_with_context(query, prior_messages),
         lambda: plan_cr_detail_from_context(query, prior_messages),
         lambda: plan_detail_with_context(query, prior_messages),
     ):
@@ -1286,6 +1367,24 @@ def _plan_get_query(query: str) -> PrefetchPlan | None:
     )
 
 
+def _with_get_suggestions(query: str, plan: "PrefetchPlan") -> "PrefetchPlan":
+    """A "get <resource>" query still offers show/list alternatives.
+
+    The registry planner can answer these before the CR branch runs, so the
+    suggestions are attached here rather than at a single planner.
+    """
+    if plan.suggestions or not re.match(r"^\s*get\b", query, re.I):
+        return plan
+    calls = plan.tool_calls or []
+    if len(calls) != 1 or calls[0].get("name") != "list_eda_resources":
+        return plan
+    key = (calls[0].get("arguments") or {}).get("resource_type")
+    cr = CR_BY_KEY.get(key) if key else None
+    if cr:
+        plan.suggestions = _list_command_suggestions(cr)
+    return plan
+
+
 def plan_list_query(query: str) -> PrefetchPlan | None:
     """
     Resolve a list/show query to tool call(s) or suggestions.
@@ -1311,7 +1410,7 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
 
     reg_plan = plan_eql_registry_query(query)
     if reg_plan:
-        return reg_plan
+        return _with_get_suggestions(query, reg_plan)
 
     eql_plans = match_eql_plans_from_query(query)
     if eql_plans:
@@ -1341,7 +1440,7 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
         return PrefetchPlan(tool_calls=[{
             "id": f"auto-{qualified}",
             "name": "list_eda_resources",
-            "arguments": {"resource_type": qualified},
+            "arguments": _list_resource_args(query, qualified),
         }])
 
     # MPLS/LDP mentioned without "interface" — suggest rather than generic list
@@ -1353,7 +1452,7 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
         plan = PrefetchPlan(tool_calls=[{
             "id": f"auto-{cr.key}",
             "name": "list_eda_resources",
-            "arguments": {"resource_type": cr.key},
+            "arguments": _list_resource_args(query, cr.key),
         }])
         if re.match(r"^\s*get\b", query, re.I):
             plan.suggestions = _list_command_suggestions(cr)

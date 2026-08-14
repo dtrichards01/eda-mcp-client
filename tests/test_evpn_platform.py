@@ -5,7 +5,8 @@ from eda_mcp_client.web.service_detail import plan_evpn_ip_prefix_query
 def test_sros_cli_routes_sros():
     call = plan_evpn_ip_prefix_query("show router bgp routes evpn ip-prefix")
     assert call["name"] == "query_eda_view"
-    assert call["arguments"]["view"] == "sros_router_evpn_ip_prefix_routes"
+    assert call["arguments"]["view"] == "sros_evpn_ip_prefix_routes"
+    assert "sros_router_evpn_ip_prefix_routes" in call["arguments"]["_fallback_views"]
 
 
 def test_srl_hint_routes_srl():

@@ -435,10 +435,12 @@ def registry_tool_plan(query: str) -> dict[str, Any] | None:
         }
 
     if entry.cr_key and entry.kind == "config" and not _STATE_HINTS.search(query):
+        from eda_mcp_client.web.query_resolver import _list_resource_args
+
         return {
             "id": f"auto-{entry.cr_key}",
             "name": "list_eda_resources",
-            "arguments": {"resource_type": entry.cr_key},
+            "arguments": _list_resource_args(query, entry.cr_key),
             "_reason": f"registry_cr:{entry.key} ({m.reason})",
         }
 

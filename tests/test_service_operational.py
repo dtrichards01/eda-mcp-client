@@ -48,9 +48,13 @@ def test_prefetch_mac_from_context():
 
 
 def test_resolve_route_disambiguation():
+    # Unqualified "ip route table" resolves to IPv4; ipv6 needs to be asked for.
     calls = resolve_prefetch_calls("show ip route table", _vnet_thread())
-    assert calls and calls[0]["name"] == "_suggestions"
-    assert any("ipv4" in (s.get("command") or "").lower() for s in calls[0]["arguments"]["suggestions"])
+    assert calls and calls[0]["name"] == "query_eda_view"
+    assert calls[0]["arguments"]["view"] == "srl_route_table_ipv4"
+
+    v6 = resolve_prefetch_calls("show ipv6 route table", _vnet_thread())
+    assert v6 and v6[0]["arguments"]["view"] == "srl_route_table_ipv6"
 
 
 def test_route_table_uses_router_not_bd():

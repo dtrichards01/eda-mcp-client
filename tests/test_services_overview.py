@@ -343,3 +343,70 @@ def test_group_overview_rows_compare_fields_from_rows():
     assert by_name["vnet-2"]["bd_evi"] == "2"
     assert by_name["vnet-1"]["bd_vni"] != by_name["vnet-2"]["bd_vni"]
 
+def test_enrich_service_cards_nodes_and_ips():
+    from eda_mcp_client.web.services_overview import (
+        _apply_active_nodes_to_vnets,
+        _ip_by_name,
+        _merge_ip_maps,
+        _nodes_by_name,
+        _set_component_ip,
+        finalize_vnet_groups,
+        group_overview_rows,
+    )
+
+    bd_rows = [
+        {"name": "bd-1", ".namespace.node.name": "leaf-1"},
+        {"name": "bd-1", ".namespace.node.name": "leaf-2"},
+    ]
+    ri_rows = [
+        {"name": "ri-1", ".namespace.node.name": "leaf-1", "spec": {"ipv4Addresses": [{"ipPrefix": "10.1.1.1/24"}]}},
+    ]
+    bd_nodes = _nodes_by_name(bd_rows)
+    ri_ips = _merge_ip_maps(_ip_by_name(ri_rows))
+    assert sorted(bd_nodes["bd-1"]) == ["leaf-1", "leaf-2"]
+    assert ri_ips["ri-1"] == ["10.1.1.1/24"]
+
+    rows = [
+        {
+            "service": "vnet-1", "namespace": "eda", "profile": "l2-only",
+            "kind": "BridgeDomain", "component": "bd-1", "detail": "—",
+            "vlan_id": "—", "evi": "1", "vni": "2",
+        },
+        {
+            "service": "vnet-1", "namespace": "eda", "profile": "l2-only",
+            "kind": "RoutedInterface", "component": "ri-1", "detail": "router=r1, if=eth-1, ip=—",
+            "vlan_id": "100", "evi": "—", "vni": "—", "iface_type": "routed",
+        },
+    ]
+    vnets, _ = group_overview_rows(rows)
+    comp_bd = next(c for c in vnets[0]["components"] if c["kind"] == "BridgeDomain")
+    comp_bd["active_nodes"] = sorted(bd_nodes["bd-1"])
+    comp_bd["nodes"] = ", ".join(comp_bd["active_nodes"])
+    comp_ri = next(c for c in vnets[0]["components"] if c["kind"] == "RoutedInterface")
+    _set_component_ip(comp_ri, ri_ips["ri-1"])
+    _apply_active_nodes_to_vnets(vnets)
+    finalize_vnet_groups(vnets)
+
+    assert vnets[0]["active_nodes"] == ["leaf-1", "leaf-2"]
+    assert comp_ri["ip_prefix"] == "10.1.1.1/24"
+    assert "leaf-1" in vnets[0]["compare_summary"]["fields"]["active_nodes"]
+    assert any(c.get("label") == "Nodes" for c in vnets[0]["chips"])
+
+
+def test_build_overview_rows_sets_ip_prefix():
+    vnets = [{
+        "metadata": {"name": "vnet-3", "namespace": "eda"},
+        "spec": {
+            "routedInterfaces": [{
+                "name": "lo-1",
+                "spec": {
+                    "router": "router-1",
+                    "interface": "lo0",
+                    "ipv6Addresses": [{"ipPrefix": "fd00::1/128"}],
+                },
+            }],
+        },
+    }]
+    rows = build_overview_rows(vnets, {}, {})
+    ri = next(r for r in rows if r["kind"] == "RoutedInterface")
+    assert ri["ip_prefix"] == "fd00::1/128"

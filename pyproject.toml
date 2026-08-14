@@ -20,6 +20,17 @@ eda-mcp-web = "eda_mcp_client.web.app:main"
 eda-mcp-client = "eda_mcp_client.launcher:main"
 eda-alarm-monitor = "eda_mcp_client.alarm_monitor.cli:main"
 
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=1.0",
+]
+
+[tool.pytest.ini_options]
+# Tests use bare `async def test_*` without per-test markers.
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

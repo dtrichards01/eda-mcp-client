@@ -211,8 +211,6 @@ def _err(result: Any) -> str | None:
     if isinstance(sc, dict):
         if sc.get("success") is True:
             return None
-        if sc.get("transactionId") is not None or sc.get("id") is not None:
-            return None
         state = str(sc.get("state") or "").lower()
         if state in ("complete", "completed", "success", "validated"):
             return None
@@ -230,6 +228,8 @@ def _err(result: Any) -> str | None:
                 if bits:
                     msg = f"{msg} — {'; '.join(bits)}"
             return str(msg)[:2000]
+        if sc.get("transactionId") is not None or sc.get("id") is not None:
+            return None
     return None
 
 

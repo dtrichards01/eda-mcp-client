@@ -373,3 +373,9 @@ uv run pytest tests/ -v --tb=short
 | `pytest` not found | `uv add --dev pytest pytest-asyncio` |
 | Async test hangs | Check for un-awaited coroutines; use `asyncio.run()` in `__main__` blocks |
 | Tests pass locally but fail in CI | Ensure no dependency on `.env` or live EDA cluster for unit tests |
+
+## VirtualNetwork templates (UI)
+
+- Templates tab: Namespace is a dropdown (`/api/namespaces`); Bridge domain name (`bd_name`) required on L2 profiles.
+- Required fields marked with `*`; hint above Parameters form.
+- Unit tests: `pytest tests/test_vnet_template.py` (includes `test_bd_name_required_for_l2_profiles`).

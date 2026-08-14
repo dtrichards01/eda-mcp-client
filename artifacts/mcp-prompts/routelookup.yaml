@@ -1,0 +1,45 @@
+apiVersion: ai.core.eda.nokia.com/v1
+kind: MCPPromptTemplate
+metadata:
+  name: routelookup
+  namespace: eda-system
+spec:
+  title: Route Lookup
+  description: >
+    Lookup route for a prefix on a node.
+    Starts WorkflowDefinition via start_workflow (dry-run first).
+  arguments:
+    - name: namespace
+      title: Namespace
+      description: EDA namespace
+      required: true
+    - name: node
+      title: Node
+      description: TopoNode name
+      required: true
+    - name: prefix
+      title: Prefix
+      description: Destination prefix
+      required: false
+    - name: name
+      title: Instance name
+      description: Optional
+      required: false
+  content:
+    - type: text
+      text:
+        template: |
+          You are a network automation assistant. Run the **Route Lookup** diagnostic
+          workflow on Nokia EDA using the `start_workflow` tool (dry-run first).
+
+          Workflow key: `routelookup` ??? resolve the cluster WorkflowDefinition
+          name via list_eda_resources(resource_type=workflowdefinition).
+
+          Map user inputs to the workflow input CR:
+          - metadata.namespace = {{namespace}}
+          - metadata.name = {{name}} (generate if empty)
+          - Node: {{node}}\n  - Prefix: {{prefix}}\n
+          Steps:
+          1. Call start_workflow with dry_run=true and complete arguments.
+          2. Summarize the dry-run transaction; ask user to confirm.
+          3. Call start_workflow with dry_run=false after confirmation.

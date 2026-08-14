@@ -13,6 +13,14 @@ def test_show_services_prefetch():
 def test_sros_evpn_prefetch():
     r = route_query("show router bgp routes evpn ip-prefix", [])
     assert r.branch == "prefetch"
+    # Literal CLI goes to the converter; EDA-domain phrasing keeps its card.
+    assert r.tool_calls[0]["name"] == "_cli_to_eql"
+    assert r.eql_suggestions
+
+
+def test_router_interconnects_keeps_dci_card():
+    r = route_query("show router interconnects", [])
+    assert r.branch == "prefetch"
     assert r.tool_calls[0]["name"] == "query_eda_view"
 
 

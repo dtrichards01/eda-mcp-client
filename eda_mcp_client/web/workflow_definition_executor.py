@@ -89,12 +89,16 @@ def build_workflow_input_cr(
         metadata["namespace"] = meta_ns
 
     cr_spec: dict[str, Any] = {}
-    skip = {"name", "metadata_name", "namespace", "fabric_namespace", "dryrun"}
+    if isinstance(user_args.get("labels"), dict):
+        metadata["labels"] = user_args["labels"]
+    if isinstance(user_args.get("annotations"), dict):
+        metadata["annotations"] = user_args["annotations"]
+    skip = {"name", "metadata_name", "namespace", "fabric_namespace", "dryrun", "labels", "annotations"}
     for key, val in user_args.items():
         kl = str(key).lower()
         if kl in skip or val is None or val == "":
             continue
-        cr_spec[kl] = val
+        cr_spec[str(key)] = val
 
     return {
         "apiVersion": f"{group}/{version}",

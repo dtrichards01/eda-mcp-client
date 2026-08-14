@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from eda_mcp_client.web.workflow_form_builder import DIAGNOSTIC_PROMPT_NAMES
+
 RUN_PROMPT_RE = re.compile(
     r"\b(?:run|render|execute|use)\s*(?:the\s+)?(?:mcp\s+)?(?:prompt\s+)?"
     r"|\brun(?=(?:create-fabric|deploy-fabric|rotate-node-certificate)\b)",
@@ -25,6 +27,7 @@ PROMPT_NAMES = (
     "create-fabric",
     "deploy-fabric",
     "rotate-node-certificate",
+    *tuple(sorted(DIAGNOSTIC_PROMPT_NAMES)),
 )
 
 MCP_PROMPT_NAMES = frozenset(PROMPT_NAMES)
@@ -58,6 +61,12 @@ def plan_prompt_prefetch(query: str) -> list[dict[str, Any]] | None:
         return None
     query = normalize_run_query(query)
     ql = query.lower().strip()
+
+    from eda_mcp_client.web.workflow_prompt_catalog import plan_diagnostic_workflow_prefetch
+
+    diagnostic = plan_diagnostic_workflow_prefetch(query)
+    if diagnostic:
+        return diagnostic
 
     vnet = plan_vnet_template_prefetch(query)
     if vnet:
@@ -106,6 +115,9 @@ def plan_prompt_prefetch(query: str) -> list[dict[str, Any]] | None:
     if m2:
         name = m2.group(1)
         if name not in ("prompt", "workflow", "workflows", "the", "wfdef"):
+            diag = plan_diagnostic_workflow_prefetch(query)
+            if diag:
+                return diag
             tool = "run_eda_prompt" if name in MCP_PROMPT_NAMES else "start_workflow"
             return [{
                 "id": f"auto-run-{name}",

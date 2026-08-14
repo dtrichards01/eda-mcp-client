@@ -114,9 +114,9 @@ async def validate() -> list[dict]:
 
         for a in list_aliases(include_disabled=True):
             flags = {
-                "counter_only": "COUNTER-ONLY" in (a.get("description") or "").upper(),
-                "note_only": False,
-                "cli_only": False,
+                "counter_only": bool(a.get("counter_only")) or "COUNTER-ONLY" in (a.get("description") or "").upper(),
+                "note_only": bool(a.get("note_only")) or (a.get("description") or "").upper().startswith("NOTE:"),
+                "cli_only": bool(a.get("cli_only")),
                 "enabled": a.get("enabled", True),
             }
             await run_one("alias", a["id"], a.get("alias") or a["id"], a["eql"], flags)

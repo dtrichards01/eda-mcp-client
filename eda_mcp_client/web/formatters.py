@@ -219,6 +219,100 @@ def format_error_detail_display(
 
 
 
+
+
+def _resource_counts_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Table: GVK + instance count per namespace (resources-counts MCP tool)."""
+    headers = ["Namespace", "Group", "Version", "Kind", "Count"]
+    table_rows: list[list[str]] = []
+    total_instances = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            count = int(row.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        total_instances += count
+        table_rows.append([
+            _cell(row.get(".namespace.name")),
+            _cell(row.get("group")),
+            _cell(row.get("version")),
+            _cell(row.get("kind")),
+            _cell(count),
+        ])
+    table_rows.sort(key=lambda r: (r[1], r[3], r[0]))
+    summary = f"{len(table_rows)} resource type(s) · {total_instances} instance(s)"
+    return _table_display("Resource Counts", headers, table_rows, summary=summary)
+
+
+def _custom_resource_schema_display(result: dict[str, Any]) -> dict[str, Any]:
+    """Pretty view for get-custom-resource-schema (JSON Schema properties table)."""
+    sc = result.get("structuredContent") if isinstance(result.get("structuredContent"), dict) else result
+    if not isinstance(sc, dict):
+        return {"type": "text", "title": "CR Schema", "summary": "No schema.", "markdown": "No schema returned."}
+    schema = sc.get("jsonSchema") if isinstance(sc.get("jsonSchema"), dict) else {}
+    title = str(schema.get("title") or schema.get("description") or sc.get("name") or "Custom Resource Schema")[:120]
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    headers = ["Property", "Type", "Required", "Description"]
+    required = set(schema.get("required") or [])
+    table_rows: list[list[str]] = []
+    for prop, spec in sorted(props.items(), key=lambda x: x[0]):
+        if not isinstance(spec, dict):
+            continue
+        ptype = spec.get("type") or ("object" if spec.get("properties") else "—")
+        if isinstance(ptype, list):
+            ptype = "/".join(str(t) for t in ptype)
+        desc = str(spec.get("description") or "")[:80]
+        table_rows.append([
+            _cell(prop),
+            _cell(ptype),
+            _cell("yes" if prop in required else ""),
+            _cell(desc),
+        ])
+    if table_rows:
+        summary = f"{len(table_rows)} propert(ies)"
+        return _table_display(title, headers, table_rows, summary=summary)
+    desc = str(schema.get("description") or "Schema returned without property list.")
+    return {
+        "type": "text",
+        "title": title,
+        "summary": "Schema metadata",
+        "markdown": desc,
+    }
+
+def _custom_resource_schema_names_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    headers = ["Schema Name", "Namespace"]
+    table_rows: list[list[str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        table_rows.append([
+            _cell(row.get("name") or meta.get("name")),
+            _cell(row.get(".namespace.name") or meta.get("namespace")),
+        ])
+    table_rows.sort(key=lambda r: (r[0], r[1]))
+    return _table_display(
+        "Custom Resource Schemas",
+        headers,
+        table_rows,
+        summary=f"{len(table_rows)} schema(s)",
+    )
+
+
+def _diagnostic_result_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return _cr_resource_rows(
+        rows,
+        "Diagnostic Results",
+        [
+            ("spec.node", "Node"),
+            ("spec.target", "Target"),
+            ("status.phase", "Phase"),
+            ("status.result", "Result"),
+        ],
+    )
+
 def _generic_rows(rows: list[dict[str, Any]], title: str = "Results") -> dict[str, Any]:
     if not rows:
         return {"type": "text", "title": title, "summary": "No rows returned.", "markdown": "No rows returned."}
@@ -431,17 +525,8 @@ _KIND_FORMATTERS = {
 
 
 def _workflow_run_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    return _cr_resource_rows(
-        rows,
-        "WorkflowRuns",
-        [
-            ("status.phase", "Phase"),
-            ("status.state", "State"),
-            ("spec.workflowDefinitionRef", "Definition"),
-            ("status.startTime", "Started"),
-            ("status.completionTime", "Completed"),
-        ],
-    )
+    from eda_mcp_client.web.workflow_runs import format_workflow_run_list_display
+    return format_workflow_run_list_display(rows)
 
 
 
@@ -449,8 +534,13 @@ def _workflow_run_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _eql_header_label(path: str) -> str:
+    """Short leaf label for EQL paths (keeps identity of dotted keys)."""
     label = (path or "").lstrip(".")
-    return label.replace(".", ".")
+    if not label:
+        return path or ""
+    if "." in label:
+        return label.rsplit(".", 1)[-1]
+    return label
 
 
 def _eql_fields_from_query(eql: str) -> list[str]:
@@ -460,45 +550,90 @@ def _eql_fields_from_query(eql: str) -> list[str]:
     return [f.strip() for f in m.group(1).split(",") if f.strip()]
 
 
-def _eql_column_defs(rows: list[dict[str, Any]], eql_query: str | None = None) -> list[tuple[str, str]]:
-    from eda_mcp_client.web.eql_views import EQLView, match_eql_view_from_query
-
-    eql = (eql_query or "").strip()
-    view = match_eql_view_from_query(eql) if eql else None
-    if view:
-        return [(c.path, c.header) for c in view.columns]
-
-    fields = _eql_fields_from_query(eql)
-    if fields:
-        return [(f, _eql_header_label(f)) for f in fields]
-
+def _eql_row_keys(rows: list[dict[str, Any]]) -> list[str]:
     keys: list[str] = []
     seen: set[str] = set()
     for row in rows[:100]:
+        if not isinstance(row, dict):
+            continue
         for key in row.keys():
             if key.startswith("_") or key in seen:
                 continue
             seen.add(key)
             keys.append(key)
+    return keys
 
-    def sort_key(k: str) -> tuple:
-        order = {
-            ".namespace.name": 0,
-            ".namespace.node.name": 1,
-            ".node.name": 2,
-            "network-instance.name": 3,
-            "name": 4,
-            "address": 5,
-            "destination": 6,
-        }
-        return (order.get(k, 50), k)
 
-    keys.sort(key=sort_key)
-    return [(k, _eql_header_label(k)) for k in keys]
+_EQL_KEY_PRIORITY = {
+    ".namespace.name": 0,
+    ".namespace.node.name": 1,
+    ".node.name": 2,
+    ".namespace.node.srl.network-instance.name": 3,
+    "name": 4,
+    "mac-address": 5,
+    "ip-address": 6,
+    "ip-prefix": 7,
+    "ipv4-prefix": 8,
+    "ipv6-prefix": 9,
+    "address": 10,
+    "destination": 11,
+    "neighbor": 12,
+    "route-distinguisher": 13,
+    "vni": 14,
+    "esi": 15,
+}
+
+
+def _merge_eql_column_defs(
+    preferred: list[tuple[str, str]],
+    rows: list[dict[str, Any]],
+) -> list[tuple[str, str]]:
+    """Prefer known headers/order, but never drop columns present in result rows."""
+    keys = _eql_row_keys(rows)
+    if not keys:
+        return list(preferred)
+    key_set = set(keys)
+    header_by_path = {p: h for p, h in preferred if p}
+    # Map preferred leaf names → first matching row key (e.g. ipv4-prefix → ip-prefix)
+    leaf_to_key: dict[str, str] = {}
+    for k in keys:
+        leaf = k.rsplit(".", 1)[-1]
+        leaf_to_key.setdefault(leaf, k)
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for path, header in preferred:
+        if not path:
+            continue
+        resolved = path if path in key_set else leaf_to_key.get(path.rsplit(".", 1)[-1])
+        if resolved and resolved not in seen:
+            out.append((resolved, header or _eql_header_label(resolved)))
+            seen.add(resolved)
+
+    remaining = [k for k in keys if k not in seen]
+    remaining.sort(key=lambda k: (_EQL_KEY_PRIORITY.get(k, 50), k))
+    for k in remaining:
+        out.append((k, header_by_path.get(k) or _eql_header_label(k)))
+    return out
+
+
+def _eql_column_defs(rows: list[dict[str, Any]], eql_query: str | None = None) -> list[tuple[str, str]]:
+    from eda_mcp_client.web.eql_views import match_eql_view_from_query
+
+    eql = (eql_query or "").strip()
+    preferred: list[tuple[str, str]] = []
+    view = match_eql_view_from_query(eql) if eql else None
+    if view:
+        preferred = [(c.path, c.header) for c in view.columns]
+    else:
+        fields = _eql_fields_from_query(eql)
+        if fields:
+            preferred = [(f, _eql_header_label(f)) for f in fields]
+    return _merge_eql_column_defs(preferred, rows)
 
 
 def format_eql_result_display(result: Any, eql_query: str | None = None) -> dict[str, Any]:
-    """Table for ad-hoc EQL results — column headers like the EDA Query Builder."""
+    """Table for ad-hoc EQL results — all returned columns (scrollable in UI)."""
     from eda_mcp_client.web.eql_views import extract_field
 
     rows = _extract_rows(result)
@@ -508,7 +643,7 @@ def format_eql_result_display(result: Any, eql_query: str | None = None) -> dict
     eql = eql_query or (result.get("eql") if isinstance(result, dict) else None) or ""
     col_defs = _eql_column_defs(rows, eql)
     if not col_defs:
-        col_defs = [(k, _eql_header_label(k)) for k in list(rows[0].keys())[:12]]
+        col_defs = [(k, _eql_header_label(k)) for k in _eql_row_keys(rows)]
 
     table_rows: list[list[str]] = []
     for row in rows[:500]:
@@ -519,29 +654,33 @@ def format_eql_result_display(result: Any, eql_query: str | None = None) -> dict
         title = eql.split(" where ")[0].strip()[:80]
     headers = [h for _, h in col_defs]
     note = f" (showing {len(table_rows)} of {len(rows)})" if len(rows) > len(table_rows) else ""
-    return _table_display(title, headers, table_rows, summary=f"{len(rows)} row(s){note}")
+    return _table_display(title, headers, table_rows, summary=f"{len(rows)} row(s) · {len(headers)} col(s){note}")
 
 
 def format_eql_view_display(view_key: str, result: Any, columns: list[dict[str, str]] | None = None) -> dict[str, Any]:
-    """Table from EQL field-projection results with short column headers."""
+    """Table from EQL results — preferred headers when known, plus all returned fields."""
     view = resolve_view(view_key)
     rows = _extract_rows(result)
     if not rows:
         title = view.label if view else view_key
         return {"type": "text", "title": title, "summary": "No rows returned.", "markdown": "No rows returned."}
-    col_defs: list[tuple[str, str]] = []
+    preferred: list[tuple[str, str]] = []
     if columns:
-        col_defs = [(c["path"], c["header"]) for c in columns]
+        preferred = [(c["path"], c["header"]) for c in columns if c.get("path")]
     elif view:
-        col_defs = [(c.path, c.header) for c in view.columns]
-    else:
-        col_defs = [(k, k) for k in rows[0].keys()]
+        preferred = [(c.path, c.header) for c in view.columns]
+    col_defs = _merge_eql_column_defs(preferred, rows)
     table_rows: list[list[str]] = []
     for row in rows:
         table_rows.append([_cell(extract_field(row, path)) for path, _ in col_defs])
     title = view.label if view else view_key
     headers = [h for _, h in col_defs]
-    return _table_display(title, headers, table_rows, summary=f"{len(table_rows)} row(s)")
+    return _table_display(
+        title,
+        headers,
+        table_rows,
+        summary=f"{len(table_rows)} row(s) · {len(headers)} col(s)",
+    )
 
 
 def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
@@ -555,6 +694,41 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
 
     rows = _extract_rows(result)
     name_l = tool_name.lower()
+
+    if "resources-counts" in name_l:
+        return _resource_counts_rows(rows) if rows else {
+            "type": "text",
+            "title": "Resource Counts",
+            "summary": "No counts returned.",
+            "markdown": "No resource counts returned.",
+        }
+    if "list-custom-resource-names" in name_l:
+        return _custom_resource_schema_names_rows(rows) if rows else {
+            "type": "text",
+            "title": "Custom Resource Schemas",
+            "summary": "No schemas returned.",
+            "markdown": "No custom resource schema names returned.",
+        }
+    if "get-custom-resource-schema" in name_l and isinstance(result, dict):
+        return _custom_resource_schema_display(result)
+    if "diagnostic-results" in name_l:
+        return _diagnostic_result_rows(rows) if rows else {
+            "type": "text",
+            "title": "Diagnostic Results",
+            "summary": "No diagnostic results.",
+            "markdown": "No diagnostic results in the current namespace.",
+        }
+    if "list-deviations" in name_l:
+        if rows:
+            from eda_mcp_client.web.resource_list import format_cr_list_display
+            return format_cr_list_display(rows, kind="Deviation", title="Deviations", max_cards=50)
+        return {
+            "type": "text",
+            "title": "Deviations",
+            "summary": "No deviations found.",
+            "markdown": "No configuration deviations in the current namespace.",
+        }
+
     if "list_eda_workflow_catalog" in name_l:
         from eda_mcp_client.web.prompt_tools import format_workflow_catalog_display
         sc = result.get("structuredContent") if isinstance(result, dict) else result
@@ -562,6 +736,20 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
     if "list_eda_prompts" in name_l:
         from eda_mcp_client.web.prompt_tools import format_prompt_list_display
         return format_prompt_list_display(result if isinstance(result, dict) else {})
+    if "list_eda_workflow_wizard" in name_l:
+        from eda_mcp_client.web.workflow_wizard import format_prompt_catalog_display
+        sc = result.get("structuredContent") if isinstance(result, dict) else result
+        return format_prompt_catalog_display(sc if isinstance(sc, dict) else {})
+
+    if "list_diagnostic_workflows" in name_l:
+        from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_list_display
+        sc = result.get("structuredContent") if isinstance(result, dict) else result
+        return format_diagnostic_workflow_list_display(sc if isinstance(sc, dict) else {})
+    if "run_diagnostic_workflow" in name_l:
+        from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_run_display
+        sc = result.get("structuredContent") if isinstance(result, dict) else result
+        return format_diagnostic_workflow_run_display(sc if isinstance(sc, dict) else {})
+
     if "run_eda_prompt" in name_l:
         from eda_mcp_client.web.prompt_tools import format_prompt_run_display
         return format_prompt_run_display(result if isinstance(result, dict) else {})
@@ -653,14 +841,21 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
         kind_l = ""
         if rows and rows[0].get("kind"):
             kind_l = str(rows[0]["kind"]).replace(" ", "").lower()
+        if "list_eda_resources" in name_l or "list-eda-resources" in name_l:
+            from eda_mcp_client.web.resource_list import format_cr_list_display
+            kind_hint = str(result.get("kind") or (rows[0].get("kind") if rows else "") or kind_l or tool_name)
+            max_cards = int((result or {}).get("max_display") or 50)
+            return format_cr_list_display(
+                rows,
+                kind=kind_hint or None,
+                title=kind_hint or None,
+                max_cards=max_cards,
+                filter_label=(result or {}).get("filter_label"),
+            )
         if "toponode" in name_l or "list_eda_toponodes" in name_l or kind_l == "toponode" or any(r.get("kind") == "TopoNode" for r in rows[:3]):
             return _toponode_rows(rows)
         if "transaction" in name_l or rows and "transactionId" in rows[0]:
             return _transaction_rows(rows)
-        if "list_eda_resources" in name_l or "list-eda-resources" in name_l:
-            from eda_mcp_client.web.resource_list import format_cr_list_display
-            kind_hint = str(result.get("kind") or (rows[0].get("kind") if rows else "") or kind_l or tool_name)
-            return format_cr_list_display(rows, kind=kind_hint or None, title=kind_hint or None)
         for k, fn in _KIND_FORMATTERS.items():
             if k in name_l or kind_l == k or kind_l == k.replace("default", "default"):
                 return fn(rows)

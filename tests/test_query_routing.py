@@ -70,8 +70,14 @@ def test_details_of_vnet_routes_to_get_cr():
         {"role": "assistant", "content": "**Virtual Networks** — 2\n\nNames: vnet-1, vnet-2"},
     ]
     calls = resolve_prefetch_calls("details of vnet-1", prior + [{"role": "user", "content": "details of vnet-1"}])
-    assert calls and calls[0]["name"] == "get_eda_cr"
-    assert calls[0]["arguments"]["name"] == "vnet-1"
+    assert calls and calls[0]["name"] == "query_eda_view"
+    assert calls[0]["arguments"]["view"] == "services_overview"
+    assert calls[0]["arguments"]["filters"]["name"] == "vnet-1"
+
+    for phrasing in ("get vnet-1", "describe vnet-1"):
+        cr_calls = resolve_prefetch_calls(phrasing, prior)
+        assert cr_calls and cr_calls[0]["name"] == "get_eda_cr", phrasing
+        assert cr_calls[0]["arguments"]["name"] == "vnet-1", phrasing
 
 
 def test_trans_post_success_uses_eda_status():
@@ -136,13 +142,24 @@ def test_non_eda_queries_skip_transaction_prefetch(query):
     assert not any(c.get("name") == "trans-post-transaction" for c in calls), calls
 
 
+PENDING_WORKFLOW = [
+    {"role": "user", "content": "run create-fabric fabric_name=test, fabric_namespace=eda"},
+    {
+        "role": "assistant",
+        "content": "Dry-run submitted for fabric **test**. Reply **confirm** to apply (dryRun=false).",
+    },
+]
+
+
 def test_eda_queries_still_detected():
     from eda_mcp_client.web.query_resolver import is_eda_query
 
     assert is_eda_query("run create-fabric fabric_name=test fabric_namespace=eda")
     assert is_eda_query("show vnets")
-    assert is_eda_query("confirm")
     assert is_eda_query("get vnet's")
+    # "confirm" is only an EDA query when it answers a pending workflow.
+    assert is_eda_query("confirm", PENDING_WORKFLOW)
+    assert not is_eda_query("confirm", [])
 
 
 if __name__ == "__main__":
@@ -172,7 +189,8 @@ def test_workflow_write_tools_only_for_workflow_queries():
     from eda_mcp_client.web.query_resolver import needs_workflow_write_tools
 
     assert needs_workflow_write_tools("run create-fabric fabric_name=test fabric_namespace=eda")
-    assert needs_workflow_write_tools("confirm")
+    assert needs_workflow_write_tools("confirm", PENDING_WORKFLOW)
+    assert not needs_workflow_write_tools("confirm", [])
     assert not needs_workflow_write_tools("show vnets")
     assert not needs_workflow_write_tools("weather conditions")
     assert not needs_workflow_write_tools("give me a report for Paris")

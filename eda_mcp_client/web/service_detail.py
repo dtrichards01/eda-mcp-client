@@ -148,14 +148,14 @@ def runnable_view_suggestion(
     fallback_views: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a chat/EQL chip with complete runnable EQL (fields + optional where)."""
-    from eda_mcp_client.web.eql_filters import build_view_eql, parse_query_filters
+    from eda_mcp_client.web.eql_filters import build_view_eql, parse_query_filters, prepare_eql_for_execution
     from eda_mcp_client.web.eql_views import VIEWS_BY_KEY
 
     view = VIEWS_BY_KEY.get(view_key)
     if not view:
         return {}
     filt = parse_query_filters(query)
-    eql = build_view_eql(view, filt)
+    eql = prepare_eql_for_execution(build_view_eql(view, filt))
     args: dict[str, Any] = {"view": view_key, "filters": filt.to_dict()}
     if fallback_views:
         args["_fallback_views"] = fallback_views

@@ -84,6 +84,14 @@ def route_query(query: str, prior_messages: list[dict] | None = None) -> IntentR
                 reasoning=_reason_from_calls(calls),
                 tool_calls=calls,
             )
+        if name == "_cli_to_eql":
+            args = calls[0].get("arguments") or {}
+            return IntentResult(
+                branch="prefetch",
+                reasoning=_reason_from_calls(calls),
+                tool_calls=calls,
+                eql_suggestions=list(args.get("suggestions") or []),
+            )
         return IntentResult(
             branch="prefetch",
             reasoning=_reason_from_calls(calls),

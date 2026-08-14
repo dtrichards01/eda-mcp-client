@@ -471,3 +471,21 @@ CLI has no LLM agent.
 - [RBAC.md](./RBAC.md) — Keycloak client setup and demo users
 - [TESTING.md](./TESTING.md)
 - `.env.example`
+
+## SROS BGP EVPN / VPN-IPv4 routes vs EQL (2026-08-12)
+
+EDA EQL for SR OS exposes BGP **counts** and **installed** tables, not the per-route EVPN/VPN RIB that TiMOS CLI shows.
+
+| CLI | EQL status | Closest EQL proxy |
+|-----|------------|-------------------|
+| `show router bgp routes evpn` (+ subtypes) | **CLI-only** per-route | `…bgp.statistics.routes-per-family.evpn` / `…family-prefix.evpn` |
+| `… evpn ip-prefix` / `… hunt` | **CLI-only** | VPRN `…service.vprn.route-table.unicast.ipv4.route` (installed T5-ish) |
+| `… evpn mac` | **CLI-only** | `…service.vpls.fdb.mac` (often empty ≠ no BGP MAC) |
+| `… evpn auto-disc` / eth-seg / incl-mcast / smet / … | **CLI-only** | family / routes-per-family EVPN; ES state under `service.system.bgp.evpn.ethernet-segment` |
+| `show router bgp routes vpn-ipv4` / hunt | **CLI-only** | `…family-prefix.vpn-ipv4` / `routes-per-family.vpn-ipv4` |
+| (bonus) BGP IPv4 unicast RIB | **Real EQL** | `…router.bgp.rib.ipv4-unicast.{local-rib,rib-in-out…}.routes` |
+
+SRL parity: `.namespace.node.srl…bgp-rib.afi-safi.evpn…` has real T2/T5 (and T1/T3/T4) local-rib + rib-in/out.
+
+Chat catalog: aliases titled `SROS · BGP EVPN …` / `SROS · BGP vpn-ipv4` with `cli_only` + honest descriptions. Re-verified via native autocomplete on `kind-eda-demo-wsl2` / `clab-3-tier-leaf-spine-dcgw`: `bgp.rib` has only ipv4/ipv6-unicast + label families — no `evpn` / `vpn-ipv4` leaves; `.bgp.routes.` has no completions.
+

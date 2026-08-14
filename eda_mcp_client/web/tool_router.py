@@ -9,7 +9,7 @@ from eda_mcp_client.web.cr_catalog import CR_BY_KEY, match_cr_from_query, resolv
 from eda_mcp_client.web.eql_views import match_eql_plans_from_query, resolve_view
 from eda_mcp_client.web.knowledge_router import auto_knowledge_tool_calls
 from eda_mcp_client.web.prompt_tools import plan_prompt_prefetch, plan_workflow_catalog_prefetch
-from eda_mcp_client.web.query_resolver import _is_list_all_query, plan_detail_query, plan_list_query, plan_services_overview
+from eda_mcp_client.web.query_resolver import _is_list_all_query, is_non_eda_query, plan_detail_query, plan_list_query, plan_services_overview
 
 # Wrong names models often emit → real MCP / local tool names
 TOOL_ALIASES: dict[str, str] = {
@@ -80,9 +80,10 @@ def normalize_tool_call(name: str, arguments: dict[str, Any] | None) -> tuple[st
     if name == "list_eda_resources":
         rt = args.get("resource_type") or args.get("kind") or args.get("type")
         cr = resolve_cr(str(rt) if rt else "")
+        out = dict(args)
         if cr:
-            return "list_eda_resources", {"resource_type": cr.key}
-        return "list_eda_resources", args
+            out["resource_type"] = cr.key
+        return "list_eda_resources", out
 
     if name == "get_eda_cr":
         rt = args.get("resource_type") or args.get("kind") or args.get("type")
@@ -268,6 +269,7 @@ LOCAL_ONLY_TOOLS = {
     "list_alarm_workflow_mappings",
     "trigger_workflow_for_alarm",
     "run_diagnostic_workflow",
+    "list_eda_workflow_wizard",
     "list_diagnostic_workflows",
     "web_search",
     "fetch_url",

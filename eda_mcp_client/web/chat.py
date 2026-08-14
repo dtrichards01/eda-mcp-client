@@ -14,7 +14,7 @@ import httpx
 from eda_mcp_client.client import EdaMcpClient
 from eda_mcp_client.transactions import get_transaction_detail, list_transactions
 from eda_mcp_client.web.formatters import format_eql_view_display, format_reply_markdown, format_tool_display
-from eda_mcp_client.web.eql_filters import QueryFilters, build_view_eql
+from eda_mcp_client.web.eql_filters import QueryFilters, build_view_eql, prepare_eql_for_execution
 from eda_mcp_client.web.eql_views import match_eql_plans_from_query, match_eql_view_from_query, match_eql_views_from_query, resolve_view, view_keys
 from eda_mcp_client.web.cr_catalog import CR_CATALOG, catalog_keys, resolve_cr, routing_guide_rows
 from eda_mcp_client.web.query_resolver import Suggestion, format_suggestions_markdown
@@ -722,6 +722,14 @@ LOCAL_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "list_eda_workflow_wizard",
+            "description": "List EDA MCP prompts and diagnostic WorkflowDefinitions from cluster",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "list_diagnostic_workflows",
             "description": (
                 "Catalog of supported diagnostic workflows with required inputs and resolved WorkflowDefinition names."
@@ -967,6 +975,32 @@ async def execute_tool(
         payload = _tool_result_payload(result)
         payload["resource_type"] = cr.key
         payload["kind"] = cr.kind
+        show_all = str(arguments.get("show_all") or "").lower() in {"1", "true", "yes"}
+        max_display = int(arguments.get("max_display") or 0)
+        if show_all:
+            max_display = 500
+        elif max_display:
+            max_display = min(max(max_display, 1), 500)
+        else:
+            max_display = 50
+        payload["max_display"] = max_display
+        list_filters: dict[str, str] = {}
+        if arguments.get("node"):
+            list_filters["node"] = str(arguments["node"])
+        if arguments.get("name"):
+            list_filters["name"] = str(arguments["name"])
+        if arguments.get("fabric"):
+            list_filters["fabric"] = str(arguments["fabric"])
+        if list_filters:
+            from eda_mcp_client.web.resource_list import filter_cr_rows, list_filter_label
+            from eda_mcp_client.web.tool_results import rows_from_tool_result
+
+            rows = filter_cr_rows(rows_from_tool_result(payload), list_filters)
+            sc = payload.get("structuredContent")
+            if isinstance(sc, dict):
+                sc["data"] = rows
+            payload["list_filters"] = list_filters
+            payload["filter_label"] = list_filter_label(list_filters)
         return payload
 
     if name == "get_eda_cr":
@@ -1062,7 +1096,7 @@ async def execute_tool(
         if not view:
             raise ValueError(f"Unknown view: {arguments.get('view')!r}. Use one of: {view_keys()}")
         filters = QueryFilters.from_dict(arguments.get("filters"))
-        eql = build_view_eql(view, filters)
+        eql = prepare_eql_for_execution(build_view_eql(view, filters))
         result = await client.call_tool("eql", {"eql": eql})
         payload = _tool_result_payload(result)
         payload["view"] = view.key
@@ -1076,7 +1110,7 @@ async def execute_tool(
                 fb_view = resolve_view(str(fb_key))
                 if not fb_view:
                     continue
-                fb_eql = build_view_eql(fb_view, filters)
+                fb_eql = prepare_eql_for_execution(build_view_eql(fb_view, filters))
                 fb_result = await client.call_tool("eql", {"eql": fb_eql})
                 fb_payload = _tool_result_payload(fb_result)
                 fb_data = (fb_payload.get("structuredContent") or {}).get("data") or []
@@ -1093,7 +1127,10 @@ async def execute_tool(
     if name == "run_eda_eql":
         if client is None:
             raise RuntimeError("MCP client required for run_eda_eql")
-        eql = str(arguments.get("eql") or "").strip()
+        eql = prepare_eql_for_execution(
+            str(arguments.get("eql") or "").strip(),
+            preserve_fields=bool(arguments.get("preserve_fields")),
+        )
         if not eql:
             raise ValueError("eql is required")
         result = await client.call_tool("eql", {"eql": eql})
@@ -1273,6 +1310,23 @@ async def execute_tool(
         payload = await tool_list_alarm_workflow_mappings()
         return {"structuredContent": payload, "display": payload.get("display")}
 
+    if name == "list_eda_workflow_wizard":
+        from eda_mcp_client.web.workflow_wizard import build_prompt_catalog, format_prompt_catalog_display
+
+        async def _exec_wiz(c, tool_name: str, tool_args: dict[str, Any]):
+            return await execute_tool(c, tool_name, tool_args, verify_ssl=verify_ssl)
+
+        prompts = await client.list_prompts()
+        defs_result = await _exec_wiz(client, "list_eda_resources", {"resource_type": "workflowdefinition"})
+        definitions = []
+        if isinstance(defs_result, dict):
+            sc = defs_result.get("structuredContent") or defs_result
+            if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                definitions = sc["data"]
+        payload = build_prompt_catalog(prompts, definitions)
+        display = format_prompt_catalog_display(payload)
+        return {"structuredContent": payload, "display": display}
+
     if name == "list_diagnostic_workflows":
         from eda_mcp_client.alarm_monitor.tools import tool_list_diagnostic_workflows
 
@@ -1301,7 +1355,9 @@ async def execute_tool(
             arguments=arguments.get("arguments") or {},
             dry_run=bool(dry_run),
         )
-        return {"structuredContent": payload}
+        from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_run_display
+        display = format_diagnostic_workflow_run_display(payload)
+        return {"structuredContent": payload, "display": display}
 
     if name == "trigger_workflow_for_alarm":
         from eda_mcp_client.alarm_monitor.tools import tool_trigger_workflow_for_alarm
@@ -2321,6 +2377,51 @@ async def run_chat(
             "agent_steps": [{"round": 0, "phase": "disambiguate", "reasoning": reason, "tools_planned": []}],
             "formatted_tables": [],
             "eql_suggestions": eql_suggestions,
+            "model": config.model,
+        }
+
+    if prefetch_calls and prefetch_calls[0].get("name") == "_cli_to_eql":
+        args = prefetch_calls[0].get("arguments") or {}
+        suggestions = list(args.get("suggestions") or [])
+        reason = prefetch_calls[0].get("_reason") or args.get("reasoning") or "CLI→EQL"
+        cli = args.get("cli") or ""
+        platform = args.get("platform") or "unknown"
+        if suggestions:
+            top = suggestions[0]
+            flags = []
+            if top.get("cli_only"):
+                flags.append("CLI-only (proxy)")
+            if top.get("counter_only"):
+                flags.append("counter-only")
+            flag_txt = f" — {', '.join(flags)}" if flags else ""
+            reply = (
+                f"**Why:** {reason}\n\n"
+                f"**CLI** (`{platform}`): `{cli}`\n\n"
+                f"**EQL**{flag_txt}:\n`{top.get('eql')}`\n\n"
+                "Use **Run** to execute, **Open in EQL tab**, or **Save as alias**."
+            )
+        else:
+            reply = (
+                f"**Why:** {reason}\n\n"
+                f"No EQL mapping found for `{cli}`. "
+                "Try a more specific CLI (include `evpn ip-prefix` / `mac` / `auto-disc`) "
+                "or browse aliases on the EQL tab."
+            )
+        return {
+            "reply": reply,
+            "reply_raw": "",
+            "messages": user_messages,
+            "tool_trace": [],
+            "reasoning_trace": [{"round": 0, "content": reason, "tools": ["_cli_to_eql"]}],
+            "agent_steps": [{
+                "round": 0,
+                "phase": "cli_to_eql",
+                "reasoning": reason,
+                "tools_planned": ["_cli_to_eql"],
+            }],
+            "formatted_tables": [],
+            "eql_suggestions": suggestions,
+            "cli_to_eql": args,
             "model": config.model,
         }
 

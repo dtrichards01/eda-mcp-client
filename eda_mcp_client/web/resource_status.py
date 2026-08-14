@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 _STATUS_PRIORITY = (
+    "syncState", "sync-state", "sync_state",
     "operState", "oper-state", "oper_state", "operationalState",
     "sessionState", "session-state", "adminState", "admin-state",
     "phase", "state", "health", "healthStatus",
@@ -27,6 +28,15 @@ def _humanize(key: str) -> str:
     return s.replace("_", " ").replace("-", " ").strip()
 
 
+def sync_state(cr: dict[str, Any]) -> str | None:
+    st = _status_dict(cr)
+    for key in ("sync-state", "syncState", "sync_state"):
+        val = st.get(key)
+        if val is not None and str(val).strip() and not isinstance(val, (dict, list)):
+            return str(val).strip()
+    return None
+
+
 def oper_state(cr: dict[str, Any]) -> str | None:
     st = _status_dict(cr)
     for key in _STATUS_PRIORITY:
@@ -38,7 +48,7 @@ def oper_state(cr: dict[str, Any]) -> str | None:
 
 def health_badge(cr: dict[str, Any]) -> dict[str, str]:
     st = _status_dict(cr)
-    raw = st.get("health") or st.get("healthStatus") or oper_state(cr) or "unknown"
+    raw = st.get("health") or st.get("healthStatus") or sync_state(cr) or oper_state(cr) or "unknown"
     text = str(raw).strip().lower()
     if any(t in text for t in _TONE_OK):
         level = "healthy"

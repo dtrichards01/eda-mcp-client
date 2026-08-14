@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import hashlib
 import time
@@ -13,7 +14,7 @@ import httpx
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -152,6 +153,9 @@ class EqlAliasBody(BaseModel):
     eql: str
     category: str | None = "general"
     enabled: bool = True
+    cli_only: bool = False
+    counter_only: bool = False
+    note_only: bool = False
 
 
 class EqlAliasUpdateBody(BaseModel):
@@ -162,6 +166,16 @@ class EqlAliasUpdateBody(BaseModel):
     eql: str | None = None
     category: str | None = None
     enabled: bool | None = None
+    cli_only: bool | None = None
+    counter_only: bool | None = None
+    note_only: bool | None = None
+
+
+class CliToEqlRequest(BaseModel):
+    cli: str
+    platform: str | None = None
+    live_validate: bool = False
+    namespace: str | None = None
 
 
 @app.get("/api/eql/aliases")
@@ -174,6 +188,35 @@ async def eql_aliases_list(
 
     items = list_aliases(platform=platform, enabled_only=enabled_only)
     return {"aliases": items, "store": store_info(), "platforms": ["normal", "srl", "sros", "any"]}
+
+
+@app.post("/api/cli-to-eql")
+async def cli_to_eql_api(body: CliToEqlRequest) -> dict[str, Any]:
+    """Deterministic SRL/SROS CLI → EQL mapping (optional live validate)."""
+    from eda_mcp_client.web.cli_eql_mapper import map_cli_to_eql
+    from eda_mcp_client.web.eql_namespace import scope_eql_to_namespace
+
+    result = map_cli_to_eql(body.cli, platform_hint=body.platform)
+    payload = result.to_dict()
+    if body.live_validate and result.mappings:
+        from eda_mcp_client.web.chat import execute_tool
+        from eda_mcp_client.web.session import with_client
+
+        eql = result.mappings[0].eql
+        if body.namespace:
+            eql = scope_eql_to_namespace(eql, body.namespace)
+        try:
+            raw = await with_client(lambda c: execute_tool(c, "run_eda_eql", {"eql": eql}))
+            data = ((raw or {}).get("structuredContent") or {}).get("data") or []
+            payload["validation"] = {
+                "ok": True,
+                "eql": eql,
+                "rows": len(data) if isinstance(data, list) else 0,
+                "columns": list(data[0].keys()) if isinstance(data, list) and data else [],
+            }
+        except Exception as exc:  # noqa: BLE001
+            payload["validation"] = {"ok": False, "eql": eql, "error": str(exc)}
+    return payload
 
 
 @app.post("/api/eql/aliases")
@@ -297,17 +340,57 @@ async def eql_managed_nodes(namespace: str | None = None) -> dict[str, Any]:
         if not name or name in seen:
             continue
         seen.add(str(name))
+        # EQL may return flat dotted keys OR nested objects:
+        #   {"spec.operatingSystem": "srl"}  vs  {"spec": {"operatingSystem": "srl"}}
+        spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+        status = row.get("status") if isinstance(row.get("status"), dict) else {}
+        os_val = (
+            row.get("spec.operatingSystem")
+            or row.get("status.operatingSystem")
+            or row.get("operatingSystem")
+            or row.get("os")
+            or spec.get("operatingSystem")
+            or status.get("operatingSystem")
+            or ""
+        )
+        state_val = (
+            row.get("status.node-state")
+            or row.get("node-state")
+            or status.get("node-state")
+            or status.get("nodeState")
+            or ""
+        )
         nodes.append(
             {
                 "name": str(name),
                 "namespace": row.get(".namespace.name") or row.get("namespace") or ns,
-                "os": row.get("spec.operatingSystem") or row.get("operatingSystem") or "",
-                "state": row.get("status.node-state") or row.get("node-state") or "",
+                "os": str(os_val).strip(),
+                "state": str(state_val).strip(),
             }
         )
     nodes.sort(key=lambda n: n["name"])
     return {"nodes": nodes, "count": len(nodes), "namespace": ns}
 
+
+@app.get("/api/eql/platform-info")
+async def eql_platform_info(eql: str, platform: str | None = None) -> dict[str, Any]:
+    """Platform applicability + cross-platform equivalents for an EQL query.
+
+    Drives Diff node gating (which nodes can possibly return rows) and the
+    "use the SRL/SROS/normalized equivalent" suggestions.
+    """
+    from eda_mcp_client.web.platform_matrix import platform_info
+
+    return platform_info(eql or "", platform)
+
+
+@app.get("/api/eql/platform-matrix")
+async def eql_platform_matrix() -> dict[str, Any]:
+    """Normalized vs SRL vs SROS coverage matrix (audit reference)."""
+    from eda_mcp_client.web.platform_matrix import matrix_rows
+
+    rows = matrix_rows()
+    return {"rows": rows, "count": len(rows)}
 
 
 class IpPrefixCatalogBody(BaseModel):
@@ -517,6 +600,7 @@ class EqlRunRequest(BaseModel):
     eql: str | None = None
     tool: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
+    preserve_fields: bool = False
 
 
 @app.post("/api/eql/run")
@@ -531,13 +615,142 @@ async def eql_run_api(body: EqlRunRequest) -> dict[str, Any]:
         eql = _normalize_eql_path((body.eql or args.get("eql") or "").strip())
         if not eql:
             raise HTTPException(status_code=400, detail="eql is required")
-        args = {"eql": eql}
+        args = {"eql": eql, "preserve_fields": body.preserve_fields}
         tool = "run_eda_eql"
     try:
         result = await with_client(lambda c: execute_tool(c, tool, args))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return result
+
+
+@app.websocket("/api/eql/stream")
+async def eql_stream_ws(websocket: WebSocket) -> None:
+    """Live EQL: native EDA `/events` stream, with polling fallback.
+
+    Tokens stay server-side — the browser authenticates with its session cookie only.
+    """
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.eql_filters import prepare_eql_for_execution
+    from eda_mcp_client.web.eql_path_registry import _normalize_eql_path
+    from eda_mcp_client.web.eql_stream import EqlLiveStream
+
+    await websocket.accept()
+
+    if auth_session.web_auth_enabled() and auth_session.get_session(websocket) is None:
+        await websocket.send_json({"type": "error", "message": "Session expired. Please sign in again.", "auth": True})
+        await websocket.close(code=4401)
+        return
+
+    stream: EqlLiveStream | None = None
+    stream_task: asyncio.Task | None = None
+
+    async def emit(payload: dict[str, Any]) -> None:
+        await websocket.send_json(payload)
+
+    async def stop_stream() -> None:
+        nonlocal stream, stream_task
+        if stream is not None:
+            stream.stop()
+        if stream_task is not None:
+            stream_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stream_task
+        stream, stream_task = None, None
+
+    try:
+        while True:
+            try:
+                message = await websocket.receive_json()
+            except (WebSocketDisconnect, RuntimeError):
+                break
+            except Exception:  # noqa: BLE001
+                continue
+
+            action = str((message or {}).get("action") or "").lower()
+
+            if action == "stop":
+                await stop_stream()
+                await websocket.send_json({"type": "status", "state": "stopped", "detail": "stopped by user"})
+                continue
+
+            if action == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+
+            if action != "start":
+                continue
+
+            await stop_stream()
+
+            eql = _normalize_eql_path(str((message or {}).get("eql") or "").strip())
+            if not eql:
+                await websocket.send_json({"type": "error", "message": "eql is required"})
+                continue
+
+            preserve_fields = bool((message or {}).get("preserve_fields"))
+            prepared_eql = prepare_eql_for_execution(eql, preserve_fields=preserve_fields)
+
+            try:
+                provider = await auth_session.resolve_token_provider(websocket)
+            except HTTPException as exc:
+                await websocket.send_json(
+                    {"type": "error", "message": str(exc.detail), "auth": exc.status_code == 401}
+                )
+                continue
+
+            async def single_shot(query: str, _provider=provider, _preserve=preserve_fields) -> dict[str, Any]:
+                from eda_mcp_client.client import EdaMcpClient
+
+                client = EdaMcpClient(token_provider=_provider, shared_auth=False)
+                async with client.connect():
+                    return await execute_tool(
+                        client,
+                        "run_eda_eql",
+                        {"eql": query, "preserve_fields": _preserve},
+                    )
+
+            mode = str((message or {}).get("mode") or "auto").lower()
+            stream = EqlLiveStream(
+                prepared_eql,
+                provider=provider,
+                emit=emit,
+                mode=mode,
+                poll_interval_ms=(message or {}).get("poll_interval_ms"),
+                single_shot=single_shot,
+            )
+
+            # Pre-flight single-shot: validates the EQL, gives instant results, and
+            # provides the row-count evidence used to detect a non-streamable path.
+            try:
+                baseline = await single_shot(prepared_eql)
+                rows = (baseline.get("structuredContent") or {}).get("data") or []
+                stream.set_baseline(len(rows))
+                await websocket.send_json(
+                    {
+                        "type": "snapshot",
+                        "reason": "initial",
+                        "transport": "query",
+                        "eql": eql,
+                        "result": baseline,
+                        "row_ids": [],
+                        "row_flags": [],
+                        "counts": {"added": 0, "changed": 0, "removed": 0},
+                        "row_count": len(rows),
+                        "synced": False,
+                        "ts": time.time(),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                await websocket.send_json({"type": "error", "message": format_error(exc)})
+                stream = None
+                continue
+
+            stream_task = asyncio.create_task(stream.run())
+    finally:
+        await stop_stream()
+        with contextlib.suppress(Exception):
+            await websocket.close()
 
 
 @app.get("/api/cr-catalog")
@@ -1043,26 +1256,147 @@ async def list_workflows() -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+
+
+@app.get("/api/prompts/form-schema")
+async def prompt_form_schema(name: str) -> dict[str, Any]:
+    """Form fields for a named MCP prompt (diagnostic workflows get full CR schema)."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.workflow_form_builder import schema_fields_for_prompt, is_diagnostic_prompt
+    from eda_mcp_client.web.workflow_wizard import build_prompt_catalog, mcp_prompt_entries
+
+    async def _fetch(client):
+        prompts = await client.list_prompts()
+        defs_result = await execute_tool(client, "list_eda_resources", {"resource_type": "workflowdefinition"})
+        definitions = []
+        if isinstance(defs_result, dict):
+            sc = defs_result.get("structuredContent") or defs_result
+            if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                definitions = sc["data"]
+        catalog = build_prompt_catalog(prompts, definitions)
+        for p in catalog.get("prompts") or []:
+            if p.get("name") == name:
+                return p
+        if is_diagnostic_prompt(name):
+            return {
+                "name": name,
+                "form_schema": schema_fields_for_prompt(name),
+                "run_mode": "start_workflow",
+            }
+        for row in mcp_prompt_entries(prompts):
+            if row.get("name") == name:
+                return row
+        raise HTTPException(status_code=404, detail=f"Prompt `{name}` not found")
+
+    try:
+        return await with_client(_fetch)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/prompts/options")
+async def prompt_field_options(field: str, namespace: str = "eda") -> dict[str, Any]:
+    """Dynamic dropdown options (namespaces, ISLs, ???) for prompt forms."""
+    from eda_mcp_client.web.chat import execute_tool
+
+    async def _fetch(client):
+        f = (field or "").lower()
+        if f in ("namespace", "namespaces"):
+            ns_result = await execute_tool(
+                client,
+                "eql",
+                {"eql": '.namespace.resources.cr.core_eda_nokia_com.v1.namespace fields [name]'},
+            )
+            names: list[str] = []
+            if isinstance(ns_result, dict):
+                sc = ns_result.get("structuredContent") or ns_result
+                data = sc.get("data") if isinstance(sc, dict) else None
+                if isinstance(data, list):
+                    for row in data:
+                        if isinstance(row, dict):
+                            n = row.get("name") or (row.get("metadata") or {}).get("name")
+                            if n:
+                                names.append(str(n))
+            return {"field": field, "options": sorted(set(names)) or ["eda"]}
+
+        if f in ("isl", "isls", "interswitchlinks", "interswitchlink"):
+            isl_result = await execute_tool(
+                client,
+                "list_eda_resources",
+                {"resource_type": "isl", "namespace": namespace},
+            )
+            options: list[dict[str, str]] = []
+            if isinstance(isl_result, dict):
+                sc = isl_result.get("structuredContent") or isl_result
+                data = sc.get("data") if isinstance(sc, dict) else None
+                if isinstance(data, list):
+                    for row in data:
+                        if not isinstance(row, dict):
+                            continue
+                        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                        iname = row.get("name") or meta.get("name") or ""
+                        if iname:
+                            options.append({"value": str(iname), "label": str(iname)})
+            return {"field": field, "namespace": namespace, "options": options}
+
+        return {"field": field, "options": []}
+
+    try:
+        return await with_client(_fetch)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+@app.get("/api/workflow-wizard")
+async def workflow_wizard_api() -> dict[str, Any]:
+    """MCP prompts from cluster (prompts/list) with workflow form schemas."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.workflow_wizard import build_prompt_catalog
+
+    async def _fetch(client):
+        prompts = await client.list_prompts()
+        defs_result = await execute_tool(client, "list_eda_resources", {"resource_type": "workflowdefinition"})
+        definitions = []
+        if isinstance(defs_result, dict):
+            sc = defs_result.get("structuredContent") or defs_result
+            if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                definitions = sc["data"]
+        return build_prompt_catalog(prompts, definitions)
+
+    try:
+        return await with_client(_fetch)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/diagnostic-workflows")
+async def list_diagnostic_workflows_api() -> dict[str, Any]:
+    """Deprecated alias ??? use /api/workflow-wizard."""
+    data = await workflow_wizard_api()
+    return {"workflows": data.get("diagnostic_workflows") or [], "count": len(data.get("diagnostic_workflows") or [])}
+
+
 @app.get("/api/prompts")
-async def list_prompts() -> list[dict[str, Any]]:
-    prompts = await with_client(lambda c: c.list_prompts())
-    return [
-        {
-            "name": p.name,
-            "title": p.title,
-            "description": p.description,
-            "arguments": [
-                {
-                    "name": a.name,
-                    "title": a.title,
-                    "description": a.description,
-                    "required": a.required,
-                }
-                for a in (p.arguments or [])
-            ],
-        }
-        for p in prompts
-    ]
+async def list_prompts() -> dict[str, Any]:
+    """Real MCP prompts from server (same source as Prompts tab)."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.workflow_wizard import build_prompt_catalog
+
+    async def _fetch(client):
+        prompts = await client.list_prompts()
+        defs_result = await execute_tool(client, "list_eda_resources", {"resource_type": "workflowdefinition"})
+        definitions = []
+        if isinstance(defs_result, dict):
+            sc = defs_result.get("structuredContent") or defs_result
+            if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                definitions = sc["data"]
+        return build_prompt_catalog(prompts, definitions)
+
+    try:
+        return await with_client(_fetch)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/prompts/get")

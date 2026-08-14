@@ -299,6 +299,12 @@ def _overlay_protocol_errors(inp: VirtualNetworkTemplateInput, label: str) -> li
             errors.append(f"{label}/bgp: bgp_peer_ip is required")
     return errors
 
+
+
+def _require_bd_name(inp: VirtualNetworkTemplateInput, errors: list[str], label: str) -> None:
+    if inp.bridge_domain_enabled and not (inp.bd_name or "").strip():
+        errors.append(f"{label}: bd_name (bridge domain name) is required")
+
 def validate_vnet_template(inp: VirtualNetworkTemplateInput) -> list[str]:
     """Return validation errors (empty list means OK)."""
     inp = apply_vnet_profile(inp)
@@ -317,6 +323,7 @@ def validate_vnet_template(inp: VirtualNetworkTemplateInput) -> list[str]:
             errors.append("l2-only: interface_selectors is required for VLAN BD association")
         if inp.router_enabled or inp.irb_enabled or inp.routed_enabled:
             errors.append("l2-only: router, IRB, and routed interfaces must not be enabled")
+        _require_bd_name(inp, errors, "l2-only")
         return errors
 
     if profile == VNET_PROFILE_L2_IRB:
@@ -332,6 +339,7 @@ def validate_vnet_template(inp: VirtualNetworkTemplateInput) -> list[str]:
             errors.append("l2-irb: interface_selectors is required for VLAN BD association")
         if inp.routed_enabled:
             errors.append("l2-irb: routed interfaces must not be enabled")
+        _require_bd_name(inp, errors, "l2-irb")
         return errors
 
     if profile == VNET_PROFILE_L3_ROUTED_ONLY:
@@ -367,6 +375,7 @@ def validate_vnet_template(inp: VirtualNetworkTemplateInput) -> list[str]:
             errors.append("l2-irb-routed: routed interface is required")
         if not inp.interface:
             errors.append("l2-irb-routed: interface is required (fabric interface reference)")
+        _require_bd_name(inp, errors, "l2-irb-routed")
         errors.extend(_overlay_protocol_errors(inp, "l2-irb-routed"))
         return errors
 
@@ -852,7 +861,7 @@ def template_schema() -> dict[str, Any]:
             "metadata": {
                 "required": [
                     {"name": "name", "type": "string", "description": "VirtualNetwork metadata.name"},
-                    {"name": "namespace", "type": "string", "description": "Target EDA namespace"},
+                    {"name": "namespace", "type": "namespace", "description": "Target EDA namespace (select from cluster)"},
                     {
                         "name": "profile",
                         "type": "string",
@@ -871,7 +880,7 @@ def template_schema() -> dict[str, Any]:
                 "profiles": [VNET_PROFILE_L2_ONLY, VNET_PROFILE_L2_IRB, VNET_PROFILE_L2_IRB_ROUTED],
                 "enabled_by": "bridge_domain_enabled",
                 "fields": [
-                    {"name": "bd_name", "type": "string", "default": "bd-<vnet-name>"},
+                    {"name": "bd_name", "type": "string", "required_for": [VNET_PROFILE_L2_ONLY, VNET_PROFILE_L2_IRB, VNET_PROFILE_L2_IRB_ROUTED], "example": "bd-my-vnet"},
                     {"name": "mac_limit", "type": "integer", "optional": True},
                 ],
             },

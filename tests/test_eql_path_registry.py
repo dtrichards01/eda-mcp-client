@@ -25,8 +25,9 @@ def test_registry_plan_mac():
 
 def test_registry_plan_route_eql():
     call = registry_tool_plan("show route table on node leaf-1")
-    assert call and call["name"] == "run_eda_eql"
-    assert "route-table" in call["arguments"]["eql"]
+    assert call and call["name"] == "query_eda_view"
+    assert call["arguments"]["view"] == "srl_route_table_ipv4"
+    assert call["arguments"]["filters"]["node"] == "leaf-1"
 
 
 def test_cluster_registry():

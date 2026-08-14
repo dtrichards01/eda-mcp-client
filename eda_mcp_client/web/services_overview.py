@@ -192,6 +192,158 @@ def _first_ipv4_prefix(addrs: Any) -> str | None:
     return None
 
 
+
+def _first_ip_prefix(addrs: Any) -> str | None:
+    v4 = _first_ipv4_prefix(addrs)
+    if v4:
+        return v4
+    if not isinstance(addrs, list):
+        return None
+    for addr in addrs:
+        if not isinstance(addr, dict):
+            if addr and "/" in str(addr):
+                return str(addr)
+            continue
+        if addr.get("ipPrefix") and "/" in str(addr.get("ipPrefix")):
+            return str(addr["ipPrefix"])
+        v6 = addr.get("ipv6Address")
+        if isinstance(v6, dict) and v6.get("ipPrefix"):
+            return str(v6["ipPrefix"])
+    return None
+
+
+def _ip_prefixes_from_spec(spec: dict[str, Any]) -> list[str]:
+    prefixes: list[str] = []
+    for key in ("ipAddresses", "ipv4Addresses", "ipv6Addresses"):
+        val = spec.get(key)
+        if not val:
+            continue
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    p = _first_ip_prefix([item])
+                    if p:
+                        prefixes.append(p)
+                elif item and "/" in str(item):
+                    prefixes.append(str(item))
+    return prefixes
+
+
+def _ip_prefixes_from_row(row: dict[str, Any]) -> list[str]:
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    prefixes = _ip_prefixes_from_spec(spec)
+    if not prefixes:
+        status = row.get("status") if isinstance(row.get("status"), dict) else {}
+        prefixes = _ip_prefixes_from_spec(status)
+    return prefixes
+
+
+def _node_from_row(row: dict[str, Any]) -> str | None:
+    for key in (
+        ".namespace.node.name",
+        "node.name",
+        ".node.name",
+        "spec.node",
+        "status.node",
+    ):
+        val = row.get(key)
+        if val and str(val) not in ("—", "?", ""):
+            return str(val)
+    return None
+
+
+def _nodes_from_row(row: dict[str, Any]) -> list[str]:
+    nodes: list[str] = []
+    n = _node_from_row(row)
+    if n:
+        nodes.append(n)
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    extra = status.get("nodes")
+    if isinstance(extra, list):
+        for item in extra:
+            if item:
+                nodes.append(str(item))
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    spec_node = spec.get("node")
+    if spec_node:
+        nodes.append(str(spec_node))
+    seen: set[str] = set()
+    out: list[str] = []
+    for x in nodes:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def _nodes_by_name(rows: list[dict[str, Any]]) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for row in rows:
+        name = row.get("name")
+        if not name:
+            continue
+        key = str(name)
+        for node in _nodes_from_row(row):
+            out.setdefault(key, set()).add(node)
+    return out
+
+
+def _ip_by_name(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for row in rows:
+        name = row.get("name")
+        if not name:
+            continue
+        prefs = _ip_prefixes_from_row(row)
+        if prefs:
+            key = str(name)
+            out.setdefault(key, []).extend(prefs)
+    return out
+
+
+def _merge_ip_maps(*maps: dict[str, list[str]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for mp in maps:
+        for name, prefs in mp.items():
+            out.setdefault(name, []).extend(prefs)
+    deduped: dict[str, list[str]] = {}
+    for name, prefs in out.items():
+        seen: set[str] = set()
+        unique: list[str] = []
+        for p in prefs:
+            if p not in seen:
+                seen.add(p)
+                unique.append(p)
+        deduped[name] = unique
+    return deduped
+
+
+def _set_component_ip(comp: dict[str, Any], prefs: list[str]) -> None:
+    if not prefs:
+        return
+    comp["ip_prefix"] = prefs[0]
+    if len(prefs) > 1:
+        comp["ip_prefixes"] = prefs
+    detail = str(comp.get("detail") or "")
+    if detail and detail != "—" and "ip=" in detail:
+        comp["detail"] = re.sub(r"ip=[^,]+", f"ip={prefs[0]}", detail)
+    elif comp.get("kind") in ("IRB", "RoutedInterface"):
+        comp["detail"] = f"ip={prefs[0]}"
+
+
+def _apply_active_nodes_to_vnets(vnets: list[dict[str, Any]]) -> None:
+    for vnet in vnets:
+        nodes: set[str] = set()
+        for comp in vnet.get("components") or []:
+            comp_nodes = comp.get("active_nodes")
+            if isinstance(comp_nodes, list):
+                nodes.update(str(n) for n in comp_nodes if n and str(n) != "—")
+        if nodes:
+            sorted_nodes = sorted(nodes)
+            vnet["active_nodes"] = sorted_nodes
+            vnet["nodes"] = ", ".join(sorted_nodes)
+
+
 def _overview_row(
     *,
     service: str,
@@ -323,6 +475,7 @@ def _compare_fields(components: list[dict[str, Any]]) -> dict[str, str]:
         "esi": _join_component_fields(components, None, "esi"),
         "route_targets": _join_component_fields(components, None, "route_target"),
         "evpn_prefixes": _join_evpn_prefixes(components),
+        "active_nodes": _join_component_fields(components, None, "nodes"),
     }
 
 
@@ -380,12 +533,23 @@ def _vnet_chips(vnet: dict[str, Any], compare_summary: dict[str, Any]) -> list[d
     evpn = compare_summary.get("evpn_prefix_routes") or 0
     if evpn:
         chips.append({"label": "EVPN routes", "value": str(evpn), "tone": "neutral"})
+    active = vnet.get("active_nodes") or []
+    if active:
+        shown = active[:6]
+        suffix = "…" if len(active) > 6 else ""
+        chips.append({
+            "label": "Nodes" if len(active) > 1 else "Node",
+            "value": ", ".join(shown) + suffix,
+            "tone": "neutral",
+        })
     return chips
 
 
 def finalize_vnet_groups(vnets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for vnet in vnets:
         summary = _compare_summary(vnet.get("components") or [])
+        if vnet.get("active_nodes"):
+            summary.setdefault("fields", {})["active_nodes"] = ", ".join(vnet["active_nodes"])
         vnet["compare_summary"] = summary
         vnet["health"] = _vnet_health(summary)
         vnet["chips"] = _vnet_chips(vnet, summary)
@@ -417,7 +581,7 @@ def group_overview_rows(rows: list[dict[str, str]]) -> tuple[list[dict[str, Any]
             "evi": row.get("evi", "—"),
             "vni": row.get("vni", "—"),
         }
-        for extra in ("esi", "route_target", "status", "ip_prefix", "ip_prefixes"):
+        for extra in ("esi", "route_target", "status", "ip_prefix", "ip_prefixes", "active_nodes", "nodes"):
             if row.get(extra):
                 comp[extra] = row[extra]
         if row.get("iface_type"):
@@ -479,12 +643,15 @@ def build_overview_rows(
             inner = _iface_spec(item)
             router_ref = str(inner.get("router") or "—")
             bd_ref = str(inner.get("bridgeDomain") or "—")
-            ip = _first_ipv4_prefix(inner.get("ipAddresses")) or "—"
-            rows.append(_overview_row(
+            ip = _first_ip_prefix(inner.get("ipAddresses")) or "—"
+            row = _overview_row(
                 service=service, namespace=ns, profile=profile,
                 kind="IRB", component=irb_name,
                 detail=f"router={router_ref}, bd={bd_ref}, ip={ip}",
-            ))
+            )
+            if ip != "—":
+                row["ip_prefix"] = ip
+            rows.append(row)
 
         for item in spec.get("routedInterfaces") or []:
             if not isinstance(item, dict):
@@ -493,7 +660,7 @@ def build_overview_rows(
             inner = _iface_spec(item)
             router_ref = str(inner.get("router") or "—")
             iface = str(inner.get("interface") or "—")
-            ip = _first_ipv4_prefix(inner.get("ipv4Addresses")) or "—"
+            ip = _first_ip_prefix(inner.get("ipv4Addresses")) or _first_ip_prefix(inner.get("ipv6Addresses")) or "—"
             iface_type = _infer_routed_iface_type(inner, ri_name, iface)
             vlan_id = _vlan_id_for_routed(inner, ri_name, iface)
             row = _overview_row(
@@ -503,6 +670,8 @@ def build_overview_rows(
                 detail=f"router={router_ref}, if={iface}, ip={ip}",
             )
             row["iface_type"] = iface_type
+            if ip != "—":
+                row["ip_prefix"] = ip
             rows.append(row)
 
         for item in spec.get("bridgeInterfaces") or []:
@@ -592,6 +761,10 @@ def parse_services_overview_filters(query: str, data: dict[str, str] | None = No
             base.vni = m.group(1)
 
     if not base.name:
+        from eda_mcp_client.web.eql_filters import parse_query_filters
+
+        if parse_query_filters(q).node:
+            return base
         for pat in (
             re.compile(r'["\']([a-zA-Z][a-zA-Z0-9_-]+)["\']'),
             re.compile(r"\bfor\s+([a-zA-Z][a-zA-Z0-9_-]+)\b", re.I),  # stopwords filtered below
@@ -663,37 +836,127 @@ def _oper_state_from_row(row: dict[str, Any] | None) -> str | None:
     return None
 
 
-async def _enrich_cards_detail(
+async def _enrich_service_cards(
     call_tool: CallTool,
     groups: dict[str, Any],
+    *,
+    cards_detail: bool = False,
 ) -> None:
+    """Enrich vnet cards with active nodes, interface IPs, and optional EVPN detail."""
     vnets = groups.get("vnets") or []
     if not vnets:
         return
-    bd_rows = await _eql_rows(
+    bd_state_rows = await _eql_rows(
         call_tool,
-        ".namespace.resources.cr.services_eda_nokia_com.v2.bridgedomainstate fields [name, status.oper-state, spec.evi, spec.vni]",
+        ".namespace.resources.cr.services_eda_nokia_com.v2.bridgedomainstate "
+        "fields [name, .namespace.node.name, status.oper-state, status.nodes, spec.evi, spec.vni]",
     )
-    rtr_rows = await _eql_rows(
+    rtr_state_rows = await _eql_rows(
         call_tool,
-        ".namespace.resources.cr.services_eda_nokia_com.v2.routerstate fields [name, status.oper-state, spec.evi, spec.vni]",
+        ".namespace.resources.cr.services_eda_nokia_com.v2.routerstate "
+        "fields [name, .namespace.node.name, status.oper-state, status.nodes, spec.evi, spec.vni]",
     )
-    prefix_rows = await _eql_rows(
+    irb_state_rows = await _eql_rows(
         call_tool,
-        ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-out-post.ip-prefix-route fields [ipv4-prefix, .namespace.node.name, .namespace.node.srl.network-instance.name]",
+        ".namespace.resources.cr.services_eda_nokia_com.v2.irbinterfacestate "
+        "fields [name, .namespace.node.name, spec.ipAddresses, spec.ipv4Addresses]",
     )
-    bd_map = _state_maps(bd_rows)
-    rtr_map = _state_maps(rtr_rows)
+    ri_state_rows = await _eql_rows(
+        call_tool,
+        ".namespace.resources.cr.services_eda_nokia_com.v1.routedinterfacestate "
+        "fields [name, .namespace.node.name, spec.ipv4Addresses, spec.ipv6Addresses]",
+    )
+    bi_state_rows = await _eql_rows(
+        call_tool,
+        ".namespace.resources.cr.services_eda_nokia_com.v2.bridgeinterfacestate "
+        "fields [name, .namespace.node.name]",
+    )
+    irb_cfg_rows = await _eql_rows(
+        call_tool,
+        ".namespace.resources.cr.services_eda_nokia_com.v2.irbinterface "
+        "fields [name, spec.ipAddresses]",
+    )
+    ri_cfg_rows = await _eql_rows(
+        call_tool,
+        ".namespace.resources.cr.services_eda_nokia_com.v1.routedinterface "
+        "fields [name, spec.ipv4Addresses, spec.ipv6Addresses]",
+    )
+    bd_cfg_rows = await _eql_rows(
+        call_tool,
+        ".namespace.resources.cr.services_eda_nokia_com.v2.bridgedomain "
+        "fields [name, status.nodes]",
+    )
+    rtr_cfg_rows = await _eql_rows(
+        call_tool,
+        ".namespace.resources.cr.services_eda_nokia_com.v2.router "
+        "fields [name, status.nodes]",
+    )
+
+    bd_nodes = _nodes_by_name(bd_state_rows)
+    rtr_nodes = _nodes_by_name(rtr_state_rows)
+    irb_nodes = _nodes_by_name(irb_state_rows)
+    ri_nodes = _nodes_by_name(ri_state_rows)
+    bi_nodes = _nodes_by_name(bi_state_rows)
+    for row in bd_cfg_rows:
+        name = row.get("name")
+        if name:
+            for node in _nodes_from_row(row):
+                bd_nodes.setdefault(str(name), set()).add(node)
+    for row in rtr_cfg_rows:
+        name = row.get("name")
+        if name:
+            for node in _nodes_from_row(row):
+                rtr_nodes.setdefault(str(name), set()).add(node)
+
+    irb_ips = _merge_ip_maps(_ip_by_name(irb_state_rows), _ip_by_name(irb_cfg_rows))
+    ri_ips = _merge_ip_maps(_ip_by_name(ri_state_rows), _ip_by_name(ri_cfg_rows))
+
+    bd_map = _state_maps(bd_state_rows)
+    rtr_map = _state_maps(rtr_state_rows)
+
     prefixes_by_router: dict[str, list[str]] = {}
-    for pr in prefix_rows:
-        ni = str(pr.get(".namespace.node.srl.network-instance.name") or pr.get("network-instance.name") or "")
-        pref = str(pr.get("ipv4-prefix") or pr.get("prefix") or "")
-        if ni and pref:
-            prefixes_by_router.setdefault(ni, []).append(pref)
+    if cards_detail:
+        prefix_rows = await _eql_rows(
+            call_tool,
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-out-post.ip-prefix-route "
+            "fields [ipv4-prefix, .namespace.node.name, .namespace.node.srl.network-instance.name]",
+        )
+        for pr in prefix_rows:
+            ni = str(pr.get(".namespace.node.srl.network-instance.name") or pr.get("network-instance.name") or "")
+            pref = str(pr.get("ipv4-prefix") or pr.get("prefix") or "")
+            if ni and pref:
+                prefixes_by_router.setdefault(ni, []).append(pref)
+
+    kind_node_maps = {
+        "BridgeDomain": bd_nodes,
+        "Router": rtr_nodes,
+        "IRB": irb_nodes,
+        "RoutedInterface": ri_nodes,
+        "BridgeInterface": bi_nodes,
+    }
+    kind_ip_maps = {
+        "IRB": irb_ips,
+        "RoutedInterface": ri_ips,
+    }
+
     for vnet in vnets:
         for comp in vnet.get("components") or []:
             kind = comp.get("kind")
-            name = comp.get("name")
+            name = str(comp.get("name") or "")
+            node_map = kind_node_maps.get(kind) or {}
+            comp_nodes = sorted(node_map.get(name) or [])
+            if comp_nodes:
+                comp["active_nodes"] = comp_nodes
+                comp["nodes"] = ", ".join(comp_nodes)
+
+            ip_map = kind_ip_maps.get(kind) or {}
+            prefs = ip_map.get(name) or []
+            if not prefs:
+                detail_ip = _detail_field(str(comp.get("detail") or ""), "ip")
+                if detail_ip and detail_ip != "—":
+                    prefs = [detail_ip]
+            _set_component_ip(comp, prefs)
+
             if kind == "BridgeDomain":
                 oper = _oper_state_from_row(bd_map.get(name))
                 if oper:
@@ -702,10 +965,20 @@ async def _enrich_cards_detail(
                 oper = _oper_state_from_row(rtr_map.get(name))
                 if oper:
                     comp["status"] = oper
-                prefs = prefixes_by_router.get(name) or []
-                if prefs:
-                    comp["evpn_ip_prefixes"] = prefs[:8]
-                    comp["evpn_ip_prefix_count"] = len(prefs)
+                if cards_detail:
+                    evpn_prefs = prefixes_by_router.get(name) or []
+                    if evpn_prefs:
+                        comp["evpn_ip_prefixes"] = evpn_prefs[:8]
+                        comp["evpn_ip_prefix_count"] = len(evpn_prefs)
+
+    _apply_active_nodes_to_vnets(vnets)
+
+
+async def _enrich_cards_detail(
+    call_tool: CallTool,
+    groups: dict[str, Any],
+) -> None:
+    await _enrich_service_cards(call_tool, groups, cards_detail=True)
 
 
 async def fetch_services_overview(call_tool: CallTool, filters: ServicesOverviewFilters | None = None) -> dict[str, Any]:
@@ -734,8 +1007,12 @@ async def fetch_services_overview(call_tool: CallTool, filters: ServicesOverview
     display_mode = _resolve_display_mode(filters, len(filtered))
     vnets, standalone = group_overview_rows(filtered)
 
-    if display_mode == "cards_detail":
-        await _enrich_cards_detail(call_tool, {"vnets": vnets})
+    if display_mode in ("cards", "cards_detail"):
+        await _enrich_service_cards(
+            call_tool,
+            {"vnets": vnets},
+            cards_detail=display_mode == "cards_detail",
+        )
         finalize_vnet_groups(vnets)
 
     return {

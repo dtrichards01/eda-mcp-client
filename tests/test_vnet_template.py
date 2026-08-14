@@ -43,6 +43,20 @@ def test_mandatory_name_namespace():
     inp = VirtualNetworkTemplateInput(name="", namespace="eda")
     assert "name is required" in validate_vnet_template(inp)
 
+def test_bd_name_required_for_l2_profiles():
+    inp = VirtualNetworkTemplateInput(
+        name="l2-vnet",
+        namespace="eda",
+        profile="l2-only",
+        bridge_domain_enabled=True,
+        vlan_enabled=True,
+        interface_selectors=["sel=a"],
+    )
+    assert any("bd_name" in e for e in validate_vnet_template(inp))
+    inp.bd_name = "bd-l2-vnet"
+    assert not validate_vnet_template(inp)
+
+
 
 def test_l2_only_bridge_domain():
     inp = VirtualNetworkTemplateInput(
@@ -282,6 +296,7 @@ def test_l2_only_vlan_ingress_policy():
     inp = VirtualNetworkTemplateInput(
         name="l2-pol",
         namespace="eda",
+        bd_name="bd-l2-pol",
         profile="l2-only",
         bridge_domain_enabled=True,
         vlan_enabled=True,
@@ -304,6 +319,7 @@ def test_l2_only_vlan_egress_policy():
     inp = VirtualNetworkTemplateInput(
         name="l2-eg",
         namespace="eda",
+        bd_name="bd-l2-eg",
         profile="l2-only",
         bridge_domain_enabled=True,
         vlan_enabled=True,
@@ -324,6 +340,7 @@ def test_vlan_ingress_and_egress_policy():
     inp = VirtualNetworkTemplateInput(
         name="vlan-both",
         namespace="eda",
+        bd_name="bd-vlan-both",
         profile="l2-only",
         bridge_domain_enabled=True,
         vlan_enabled=True,
@@ -346,6 +363,7 @@ def _l2_irb_base(**overrides):
         name="irb-vnet",
         namespace="eda",
         profile="l2-irb",
+        bd_name="bd-irb-vnet",
         bridge_domain_enabled=True,
         router_enabled=True,
         irb_enabled=True,
@@ -405,6 +423,7 @@ def test_l2_irb_routed_all_attachment_policies():
     inp = VirtualNetworkTemplateInput(
         name="combo-pol",
         namespace="eda",
+        bd_name="bd-combo-pol",
         profile="l2-irb-routed",
         bridge_domain_enabled=True,
         router_enabled=True,
@@ -488,6 +507,7 @@ def test_qos_filter_legacy_args_map_to_vlan():
         "name": "vnet-qos",
         "namespace": "eda",
         "profile": "l2-only",
+        "bd_name": "bd-vnet-qos",
         "interface_selectors": "sel=a",
         "filter": "my-filter",
         "qos": "my-qos",
@@ -497,6 +517,19 @@ def test_qos_filter_legacy_args_map_to_vlan():
     assert vlan["ingress"]["filters"] == ["my-filter"]
     assert vlan["ingress"]["qosPolicies"] == ["my-qos"]
 
+
+
+
+def test_qos_policy_catalog_uses_v2_api_version():
+    """Ingress/EgressPolicy are qos_eda_nokia_com v2 — v1 list returns no rows on current EDA."""
+    from eda_mcp_client.web.cr_catalog import CR_CATALOG
+
+    ingress = next(c for c in CR_CATALOG if c.key == "ingresspolicy")
+    egress = next(c for c in CR_CATALOG if c.key == "egresspolicy")
+    assert ingress.version == "v2"
+    assert egress.version == "v2"
+    assert ingress.list_args()["version"] == "v2"
+    assert egress.list_args()["version"] == "v2"
 
 def test_template_schema_has_qos_filter_dropdowns():
     schema = template_schema()
@@ -620,6 +653,7 @@ def test_l2_irb_routed_full_template():
     inp = VirtualNetworkTemplateInput(
         name="combo-vnet",
         namespace="eda",
+        bd_name="bd-combo-vnet",
         profile="l2-irb-routed",
         bridge_domain_enabled=True,
         router_enabled=True,
@@ -647,6 +681,7 @@ def test_l2_irb_routed_requires_routed_interface():
     inp = VirtualNetworkTemplateInput(
         name="combo-miss",
         namespace="eda",
+        bd_name="bd-combo-miss",
         profile="l2-irb-routed",
         bridge_domain_enabled=True,
         router_enabled=True,
@@ -663,6 +698,7 @@ def test_l2_irb_routed_static_overlay_route():
     inp = VirtualNetworkTemplateInput(
         name="combo-static",
         namespace="eda",
+        bd_name="bd-combo-static",
         profile="l2-irb-routed",
         bridge_domain_enabled=True,
         router_enabled=True,

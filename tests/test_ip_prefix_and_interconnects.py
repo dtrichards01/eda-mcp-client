@@ -55,6 +55,15 @@ class TestInterconnectOverview(unittest.TestCase):
             "bridgedomain",
         )
 
+    def test_dci_phrase_both_kinds(self):
+        for q in ("show me dci", "show dci", "show DCI interconnects", "list dci"):
+            self.assertTrue(is_interconnects_overview_query(q), q)
+            self.assertIsNone(parse_interconnects_overview_filters(q).kind, q)
+        calls = resolve_prefetch_calls("show me dci", [])
+        self.assertTrue(calls)
+        self.assertEqual(calls[0]["arguments"]["view"], "interconnects_overview")
+        self.assertNotIn("kind", calls[0]["arguments"].get("filters") or {})
+
     def test_prefetch(self):
         calls = resolve_prefetch_calls("show router interconnects", [])
         self.assertTrue(calls)
@@ -81,6 +90,8 @@ class TestInterconnectOverview(unittest.TestCase):
         self.assertEqual(card["ref"], "router-1")
         self.assertEqual(card["evi"], "1000")
         self.assertIn("compare_summary", card)
+        self.assertEqual(card["resource_type"], "routerinterconnect")
+        self.assertTrue(card["compare_key"].startswith("RouterInterconnect:"))
 
 
 if __name__ == "__main__":

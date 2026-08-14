@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acme.Com</title>
-  <link rel="stylesheet" href="/static/style.css?v=26" />
+  <link rel="stylesheet" href="/static/style.css?v=42" />
 </head>
 <body>
   <header class="topbar">
@@ -204,6 +204,7 @@
           <h3 class="txn-subheading">Profile</h3>
           <div id="vnet-profile-cards" class="template-profile-cards"></div>
           <h3 class="txn-subheading">Parameters</h3>
+          <p class="muted template-required-hint">Fields marked with <span class="required-asterisk">*</span> are required.</p>
           <form id="vnet-template-form" class="template-form" autocomplete="off"></form>
           <div class="template-actions">
             <button type="button" id="vnet-preview-cr" class="btn secondary">Preview CR</button>
@@ -272,6 +273,7 @@
                   <option value="fabric">fabric</option>
                   <option value="ops">ops</option>
                   <option value="mpls">mpls</option>
+                  <option value="vpn">vpn</option>
                   <option value="general">general</option>
                 </select>
                 <label class="eql-alias-check"><input type="checkbox" id="eql-alias-show-disabled" /> Show disabled</label>
@@ -289,37 +291,86 @@
             <div class="eql-compare-header">
               <h3>Compare nodes</h3>
               <div class="eql-compare-actions">
-                <input id="eql-compare-filter" class="search" placeholder="Filter nodes…" aria-label="Filter managed nodes" />
-                <select id="eql-compare-preset" class="search" aria-label="Preset shortcuts">
-                  <option value="">Presets (optional)</option>
-                  <option value="result">From last result</option>
-                  <option value="dc1">DC1: dc-gw-1 ↔ dc-gw-2</option>
-                  <option value="dc2">DC2: dc-gw-3 ↔ dc-gw-4</option>
-                  <option value="dcgw-all">All dc-gw-*</option>
-                  <option value="clear">Clear selection</option>
-                </select>
-                <input id="eql-compare-key" class="search" placeholder="Compare key (auto)" title="Row key field, e.g. ipv4-prefix or ip-prefix" />
+                <input id="eql-compare-filter" class="search" placeholder="Search nodes…" aria-label="Search managed nodes" />
+                <label class="eql-alias-check" title="Show only nodes present in the last EQL result">
+                  <input type="checkbox" id="eql-compare-from-result" /> From last result
+                </label>
+                <button id="eql-compare-keys-toggle" class="btn secondary eql-compare-keys-btn" type="button"
+                        aria-expanded="false" aria-controls="eql-compare-keys-panel"
+                        title="Choose the row identity and which fields are compared">
+                  Key: <span id="eql-compare-key-summary">auto</span>
+                </button>
                 <button id="eql-compare-refresh-nodes" class="btn secondary" type="button" title="Reload TopoNodes">↻ nodes</button>
-                <button id="eql-compare-run" class="btn secondary" type="button">Diff last result</button>
+                <button id="eql-compare-clear" class="btn secondary" type="button" title="Clear Set A and Set B">Clear sets</button>
+                <button id="eql-compare-run" class="btn secondary" type="button">Diff A vs B</button>
+                <label id="eql-compare-follow-wrap" class="eql-alias-check hidden" title="Re-run this diff on every live update">
+                  <input type="checkbox" id="eql-compare-follow-live" checked /> Follow live
+                </label>
               </div>
             </div>
-            <div id="eql-compare-nodes" class="eql-compare-nodes" role="group" aria-label="Managed nodes"></div>
+            <div id="eql-compare-notice" class="eql-compare-notice hidden" role="status" aria-live="polite"></div>
+            <div id="eql-compare-keys-panel" class="eql-compare-keys-panel hidden">
+              <div class="eql-compare-keys-bar">
+                <input id="eql-compare-field-search" class="search" type="search" placeholder="Filter fields…" aria-label="Filter result fields" />
+                <span id="eql-compare-keys-state" class="eql-compare-keys-state muted"></span>
+                <button id="eql-compare-keys-reset" class="btn secondary" type="button" title="Back to the automatic key with every other field compared">Reset to auto</button>
+              </div>
+              <div id="eql-compare-field-roles" class="eql-compare-role-list" aria-label="Diff field roles"></div>
+              <p class="muted eql-compare-keys-hint">
+                One list, one role per field — both sets always use the same fields.
+                <strong>Key</strong> is the row identity; pick several for a composite key.
+                <strong>Value</strong> fields are compared where keys match, and default to every non-key field.
+                Fields are ranked by how well they identify a row, and <em>unique</em> marks one that never repeats within a node.
+              </p>
+            </div>
+            <div class="eql-compare-picker" role="group" aria-label="Node compare sets">
+              <div class="eql-compare-pane">
+                <div class="eql-compare-pane-title">Candidates</div>
+                <div id="eql-compare-candidates" class="eql-compare-list" role="listbox" aria-label="Candidate nodes"></div>
+              </div>
+              <div class="eql-compare-pane eql-compare-set-pane">
+                <div class="eql-compare-pane-title">Set A <span class="muted">(baseline)</span></div>
+                <div id="eql-compare-set-a" class="eql-compare-chips" aria-label="Set A nodes"></div>
+              </div>
+              <div class="eql-compare-pane eql-compare-set-pane">
+                <div class="eql-compare-pane-title">Set B <span class="muted">(peers)</span></div>
+                <div id="eql-compare-set-b" class="eql-compare-chips" aria-label="Set B nodes"></div>
+              </div>
+            </div>
             <div id="eql-compare-results" class="eql-compare-results hidden"></div>
-            <p class="muted eql-alias-hint">Pick any managed TopoNodes (multi-select). Last EQL result nodes are highlighted. Diff by prefix key after running a query.</p>
+            <p class="muted eql-alias-hint">Platform gating: nodes whose OS cannot satisfy the current query are <strong>disabled</strong> with a reason (an SR OS-only path cannot return SR Linux rows). <code>normal</code> / platform-agnostic queries leave every node selectable. Nodes in the last result get a stronger highlight; <strong>From last result</strong> filters to them. Diff supports <strong>composite keys</strong> — use the <strong>Key</strong> button to set row identity and which fields are compared.</p>
           </div>
 
           <label for="eql-tab-namespace">Namespace (optional)</label>
           <select id="eql-tab-namespace" class="search">
             <option value="">All namespaces (cluster-wide)</option>
           </select>
-          <label for="eql-tab-input">Query</label>
+          <div class="eql-query-header">
+            <label for="eql-tab-input">Query</label>
+            <div class="eql-query-actions">
+              <span id="eql-live-status" class="eql-live-status hidden" role="status" aria-live="polite">
+                <span id="eql-live-dot" class="eql-live-dot"></span>
+                <span id="eql-live-state-text" class="eql-live-state-text">stopped</span>
+                <span id="eql-live-changes" class="eql-live-changes"></span>
+                <span id="eql-live-updated" class="eql-live-updated"></span>
+              </span>
+              <select id="eql-live-interval" class="search eql-live-interval hidden" aria-label="Polling interval" title="Polling interval — used only when a path cannot stream natively">
+                <option value="5000">poll 5s</option>
+                <option value="8000" selected>poll 8s</option>
+                <option value="15000">poll 15s</option>
+                <option value="30000">poll 30s</option>
+              </select>
+              <button id="eql-live-toggle" class="btn secondary eql-live-toggle" type="button" aria-pressed="false" title="Stream results as state changes (EDA /events)">Live</button>
+              <button id="eql-clear-bottom" class="btn secondary" type="button">Clear</button>
+              <button id="eql-run-bottom" class="btn primary" type="button">Run query</button>
+            </div>
+          </div>
+          <div id="eql-live-transport-note" class="eql-live-transport-note hidden" role="status" aria-live="polite"></div>
           <div class="eql-input-wrap">
             <textarea id="eql-tab-input" rows="6" spellcheck="false" class="search mono" placeholder="Type .namespace… or ask what you want to check"></textarea>
             <ul id="eql-suggest" class="eql-suggest hidden" role="listbox" aria-label="EQL suggestions"></ul>
           </div>
           <div class="eql-run-bar">
-            <button id="eql-clear-bottom" class="btn secondary" type="button">Clear</button>
-            <button id="eql-run-bottom" class="btn primary" type="button">Run query</button>
             <span class="muted eql-run-hint">Enter applies suggestion · Ctrl+Enter runs query · Esc closes suggestions</span>
           </div>
           <div id="eql-results" class="eql-results hidden"></div>
@@ -381,17 +432,24 @@
       <div class="split">
         <div class="list-pane">
           <div class="pane-header">
-            <h2>Prompts</h2>
+            <h2>MCP Prompts</h2>
             <button id="refresh-prompts" class="btn secondary">Refresh</button>
           </div>
+          <p class="muted pane-hint">Registered on cluster via <code>MCPPromptTemplate</code> CRs (<code>prompts/list</code>).</p>
           <ul id="prompt-list" class="item-list"></ul>
         </div>
         <div class="detail-pane">
           <h2 id="prompt-title">Select a prompt</h2>
           <p id="prompt-desc" class="muted"></p>
-          <label for="prompt-args">Arguments (JSON)</label>
-          <textarea id="prompt-args" rows="8" spellcheck="false">{}</textarea>
-          <button id="get-prompt" class="btn primary" disabled>Render prompt</button>
+          <div id="prompt-wizard-fields" class="prompt-wizard-fields"></div>
+          <details class="prompt-advanced">
+            <summary>Advanced (JSON)</summary>
+            <textarea id="prompt-args" rows="6" spellcheck="false">{}</textarea>
+          </details>
+          <div class="prompt-actions">
+            <button id="preview-prompt" class="btn secondary hidden">Preview template</button>
+            <button id="run-prompt" class="btn primary" disabled>Run prompt (dry-run)</button>
+          </div>
         </div>
       </div>
     </section>
@@ -409,7 +467,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=83"></script>
+  <script src="/static/app.js?v=111"></script>
 
   <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">

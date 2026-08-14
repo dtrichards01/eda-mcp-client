@@ -124,7 +124,8 @@ def build_interconnect_card(cr: dict[str, Any], *, kind_label: str, family: str)
         "namespace": ns,
         "kind": kind_label,
         "family": family,
-        "resource_type": kind_label.lower(),
+        "resource_type": kind_label.lower().replace(" ", ""),
+        "compare_key": f"{kind_label}:{ns}/{name}",
         "health": health,
         "chips": status_chips(cr),
         "status": oper_s,
@@ -166,14 +167,23 @@ def is_interconnects_overview_query(query: str) -> bool:
     q = (query or "").strip()
     if not q:
         return False
+    # Explicit DCI shorthand → both RouterInterconnect + BridgeDomainInterconnect
     if re.search(
-        r"\b(?:show|list|get)\s+(?:all\s+)?(?:router\s*)?interconnects?\b",
+        r"\b(?:show|list|get)\s+(?:me\s+)?(?:all\s+)?dci(?:\s+interconnects?)?\b",
+        q,
+        re.I,
+    ):
+        return True
+    if re.search(r"\b(?:list|show)\s+dci\b|\bdci\s+interconnects?\b", q, re.I):
+        return True
+    if re.search(
+        r"\b(?:show|list|get)\s+(?:me\s+)?(?:all\s+)?(?:router\s*)?interconnects?\b",
         q,
         re.I,
     ):
         return True
     if re.search(
-        r"\b(?:show|list|get)\s+(?:all\s+)?bridge[\s-]?domain\s*interconnects?\b",
+        r"\b(?:show|list|get)\s+(?:me\s+)?(?:all\s+)?bridge[\s-]?domain\s*interconnects?\b",
         q,
         re.I,
     ):
@@ -188,7 +198,14 @@ def parse_interconnects_overview_filters(query: str, data: dict[str, str] | None
         return InterconnectsOverviewFilters.from_dict(data)
     q = query or ""
     kind = None
-    if re.search(r"\bbridge[\s-]?domain\b|\bbridgedomaininterconnects?\b", q, re.I):
+    # "show me dci" / "list dci" → both kinds (no kind filter)
+    is_dci_both = bool(
+        re.search(r"\bdci\b", q, re.I)
+        and not re.search(r"\bbridge[\s-]?domain\b|\brouter\s*interconnect", q, re.I)
+    )
+    if is_dci_both:
+        kind = None
+    elif re.search(r"\bbridge[\s-]?domain\b|\bbridgedomaininterconnects?\b", q, re.I):
         kind = "bridgedomain"
     elif re.search(r"\brouter\s*interconnects?\b|\brouterinterconnects?\b", q, re.I) and not re.search(
         r"\bbridge", q, re.I
