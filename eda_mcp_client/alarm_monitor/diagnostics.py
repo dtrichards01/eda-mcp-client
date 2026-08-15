@@ -76,7 +76,7 @@ DIAGNOSTIC_WORKFLOWS: dict[str, DiagnosticWorkflow] = {
     "islping": DiagnosticWorkflow(
         key="islping", kind="IslPing", title="ISL Ping",
         aliases=("isl-ping", "isl_ping"),
-        required_inputs=("namespace", "fabric"), optional_inputs=("node", "name"),
+        required_inputs=("namespace",), optional_inputs=("fabric", "isls", "islSelectors", "addressFamily", "count", "timeoutSeconds", "name"),
         description="Ping across inter-switch links in a fabric.",
     ),
 }
@@ -148,8 +148,23 @@ def resolve_diagnostic_definition_name(
 
 
 def validate_workflow_args(workflow_key: str, args: dict[str, Any]) -> list[str]:
+    from eda_mcp_client.web.workflow_form_builder import normalize_workflow_input_args
+
     resolved = resolve_diagnostic_key(workflow_key) or workflow_key
     wf = DIAGNOSTIC_WORKFLOWS.get(resolved)
     if not wf:
         return []
-    return [field for field in wf.required_inputs if not str(args.get(field) or "").strip()]
+    norm = normalize_workflow_input_args(resolved, dict(args or {}))
+    missing = [field for field in wf.required_inputs if not str(norm.get(field) or args.get(field) or "").strip()]
+    if resolved == "islping":
+        scoped = bool(
+            str(norm.get("fabric") or args.get("fabric") or "").strip()
+            or norm.get("isls")
+            or norm.get("islSelectors")
+            or args.get("isls")
+            or args.get("islSelectors")
+            or args.get("interSwitchLinks")
+        )
+        if not scoped:
+            missing.append("fabric|isls|islSelectors")
+    return missing

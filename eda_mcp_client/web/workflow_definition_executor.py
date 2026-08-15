@@ -48,8 +48,17 @@ async def fetch_workflow_definition(
     *,
     namespace: str | None = None,
 ) -> dict[str, Any] | None:
+    from eda_mcp_client.alarm_monitor.diagnostics import resolve_diagnostic_definition_name
+
     rows = _rows(await execute(client, "list_eda_resources", {"resource_type": "workflowdefinition"}))
     want = (name or "").strip().lower()
+    diag_resolved = resolve_diagnostic_definition_name(name, rows)
+    if diag_resolved:
+        for row in rows:
+            if _wf_def_name(row).lower() == diag_resolved.lower():
+                if namespace and _wf_def_namespace(row) != namespace:
+                    continue
+                return row
     for row in rows:
         if _wf_def_name(row).lower() == want:
             if namespace and _wf_def_namespace(row) != namespace:
@@ -74,6 +83,11 @@ def build_workflow_input_cr(
     kind = str(flow.get("kind") or "")
     if not group or not kind:
         raise ValueError("WorkflowDefinition has no flowDefinitionResource")
+    if "{{" in group or "{{" in kind or "{{" in version:
+        raise ValueError(
+            f"WorkflowDefinition flowDefinitionResource has unresolved template placeholders: "
+            f"group={group!r} version={version!r} kind={kind!r}"
+        )
 
     def_name = _wf_def_name(wf_def)
     ns_default = _wf_def_namespace(wf_def)
@@ -128,6 +142,23 @@ async def start_workflow(
             "trace": trace,
         }
 
+    from eda_mcp_client.alarm_monitor.diagnostics import resolve_diagnostic_key
+    from eda_mcp_client.web.workflow_form_builder import (
+        form_values_to_workflow_args,
+        is_diagnostic_prompt,
+        normalize_workflow_input_args,
+        schema_fields_for_prompt,
+    )
+    flow = (wf_def.get("spec") or {}).get("flowDefinitionResource") or {}
+    wf_key = resolve_diagnostic_key(definition_name) or str(flow.get("kind") or definition_name or "").lower()
+    if is_diagnostic_prompt(wf_key):
+        args = form_values_to_workflow_args(
+            wf_key,
+            args,
+            form_schema=schema_fields_for_prompt(wf_key),
+        )
+    else:
+        args = normalize_workflow_input_args(wf_key, args)
     try:
         input_cr = build_workflow_input_cr(wf_def, args)
     except ValueError as exc:

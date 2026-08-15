@@ -1321,6 +1321,54 @@ async def prompt_field_options(field: str, namespace: str = "eda") -> dict[str, 
                                 names.append(str(n))
             return {"field": field, "options": sorted(set(names)) or ["eda"]}
 
+        if f in ("node", "nodes", "toponode", "toponodes"):
+            from eda_mcp_client.web.eql_namespace import scope_eql_to_namespace
+
+            eql = (
+                ".namespace.resources.cr.core_eda_nokia_com.v1.toponode "
+                "fields [name, spec.operatingSystem]"
+            )
+            eql = scope_eql_to_namespace(eql, namespace or None)
+            node_result = await execute_tool(client, "run_eda_eql", {"eql": eql})
+            options: list[dict[str, str]] = []
+            rows: list[Any] = []
+            if isinstance(node_result, dict):
+                sc = node_result.get("structuredContent") or node_result
+                if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                    rows = sc["data"]
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                nname = row.get("name") or ""
+                if not nname:
+                    continue
+                os_val = row.get("spec.operatingSystem") or row.get("operatingSystem") or ""
+                label = f"{nname} ({os_val})" if os_val else str(nname)
+                options.append({"value": str(nname), "label": label})
+            options.sort(key=lambda o: o["value"])
+            return {"field": field, "namespace": namespace, "options": options}
+
+        if f in ("fabric", "fabrics"):
+            from eda_mcp_client.web.eql_namespace import scope_eql_to_namespace
+
+            eql = ".namespace.resources.cr.fabrics_eda_nokia_com.v1.fabric fields [name]"
+            eql = scope_eql_to_namespace(eql, namespace or None)
+            fab_result = await execute_tool(client, "run_eda_eql", {"eql": eql})
+            options: list[dict[str, str]] = []
+            rows: list[Any] = []
+            if isinstance(fab_result, dict):
+                sc = fab_result.get("structuredContent") or fab_result
+                if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                    rows = sc["data"]
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                fname = row.get("name") or ""
+                if fname:
+                    options.append({"value": str(fname), "label": str(fname)})
+            options.sort(key=lambda o: o["value"])
+            return {"field": field, "namespace": namespace, "options": options}
+
         if f in ("isl", "isls", "interswitchlinks", "interswitchlink"):
             isl_result = await execute_tool(
                 client,

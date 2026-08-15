@@ -1098,7 +1098,108 @@ textarea { font-family: ui-monospace, monospace; resize: vertical; }
   color: #c5d4ff;
   margin-bottom: 0.35rem;
 }
-.cr-list-cards .cr-list-card { border-left: 3px solid #7c9cff; }
+.cr-list-cards .cr-list-card {
+  border-left: 3px solid #7c9cff;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.cr-list-cards .cr-list-card.sync-accent-ok {
+  border-left-color: #3fb950;
+  box-shadow: inset 3px 0 0 rgba(63, 185, 80, 0.35);
+}
+.cr-list-cards .cr-list-card.sync-accent-bad {
+  border-left-color: #f85149;
+  box-shadow: inset 3px 0 0 rgba(248, 81, 73, 0.35);
+}
+.cr-list-cards .cr-list-card.sync-accent-warn {
+  border-left-color: #e8b84e;
+  box-shadow: inset 3px 0 0 rgba(232, 184, 74, 0.35);
+}
+.cr-list-cards .cr-list-card .cr-list-node-header {
+  border-radius: 6px;
+  padding: 0.15rem 0.35rem;
+  margin: -0.15rem -0.35rem 0.1rem;
+}
+.cr-list-cards .cr-list-card.sync-accent-ok .cr-list-node-header {
+  background: linear-gradient(90deg, rgba(63, 185, 80, 0.12), transparent 70%);
+}
+.cr-list-cards .cr-list-card.sync-accent-bad .cr-list-node-header {
+  background: linear-gradient(90deg, rgba(248, 81, 73, 0.14), transparent 70%);
+}
+.cr-list-cards .cr-list-card.sync-accent-warn .cr-list-node-header {
+  background: linear-gradient(90deg, rgba(232, 184, 74, 0.14), transparent 70%);
+}
+
+.cr-list-node-state-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.15rem 0 0.35rem;
+}
+.node-state-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  font-weight: 650;
+  padding: 0.32rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,0.04);
+  white-space: nowrap;
+}
+.node-state-box-label {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.node-state-box-value {
+  font-weight: 700;
+}
+.node-state-box.tone-ok {
+  border-color: rgba(63, 185, 80, 0.65);
+  background: rgba(63, 185, 80, 0.22);
+}
+.node-state-box.tone-ok .node-state-box-value { color: #b8f0c8; }
+.node-state-box.tone-bad {
+  border-color: rgba(248, 81, 73, 0.65);
+  background: rgba(248, 81, 73, 0.22);
+}
+.node-state-box.tone-bad .node-state-box-value { color: #ffc8c4; }
+.node-state-box.tone-warn {
+  border-color: rgba(232, 184, 74, 0.65);
+  background: rgba(232, 184, 74, 0.22);
+}
+.node-state-box.tone-warn .node-state-box-value { color: #f5dfa0; }
+.cr-list-sync-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.15rem 0 0.35rem;
+}
+.status-chip.sync-chip.prominent {
+  font-size: 0.8rem;
+  font-weight: 700;
+  padding: 0.28rem 0.65rem;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+.status-chip.sync-chip.prominent.tone-ok {
+  border-color: rgba(63, 185, 80, 0.65);
+  background: rgba(63, 185, 80, 0.22);
+  color: #b8f0c8;
+}
+.status-chip.sync-chip.prominent.tone-bad {
+  border-color: rgba(248, 81, 73, 0.65);
+  background: rgba(248, 81, 73, 0.22);
+  color: #ffc8c4;
+}
+.status-chip.sync-chip.prominent.tone-warn {
+  border-color: rgba(232, 184, 74, 0.65);
+  background: rgba(232, 184, 74, 0.22);
+  color: #f5dfa0;
+}
 .drill-host { display: flex; flex-direction: column; gap: 0.35rem; }
 
 
@@ -2026,10 +2127,6 @@ tr.eql-row-removed > td:first-child { box-shadow: inset 3px 0 0 #f85149; }
   background: var(--input-bg, #1a2332);
   color: inherit;
 }
-.prompt-wizard-fields .req::after {
-  content: " *";
-  color: #f59e0b;
-}
 .prompt-advanced {
   margin: 0.5rem 0;
   font-size: 0.85rem;
@@ -2052,4 +2149,26 @@ tr.eql-row-removed > td:first-child { box-shadow: inset 3px 0 0 #f85149; }
 .pane-hint {
   margin: 0.25rem 0 0.75rem;
   font-size: 0.85rem;
+}
+
+#panel-prompts .detail-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#panel-prompts .prompt-detail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 0.25rem;
+}
+#panel-prompts .prompt-actions {
+  flex-shrink: 0;
+  position: sticky;
+  bottom: 0;
+  background: var(--panel);
+  border-top: 1px solid var(--border, #3a4a5c);
+  padding-top: 0.65rem;
+  margin-top: 0.25rem;
+  z-index: 2;
 }

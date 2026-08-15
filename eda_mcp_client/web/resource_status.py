@@ -4,8 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_STATUS_PRIORITY = (
-    "syncState", "sync-state", "sync_state",
+_OPER_PRIORITY = (
     "operState", "oper-state", "oper_state", "operationalState",
     "sessionState", "session-state", "adminState", "admin-state",
     "phase", "state", "health", "healthStatus",
@@ -13,7 +12,12 @@ _STATUS_PRIORITY = (
     "ready", "conditions",
 )
 
-_TONE_OK = ("up", "ready", "healthy", "complete", "success", "established", "active", "running")
+_STATUS_PRIORITY = (
+    "syncState", "sync-state", "sync_state",
+    *_OPER_PRIORITY,
+)
+
+_TONE_OK = ("up", "ready", "healthy", "complete", "success", "established", "active", "running", "synced")
 _TONE_BAD = ("down", "fail", "error", "critical", "unhealthy", "idle", "notready")
 _TONE_WARN = ("degraded", "warning", "pending", "partial", "unknown")
 
@@ -29,9 +33,14 @@ def _humanize(key: str) -> str:
 
 
 def sync_state(cr: dict[str, Any]) -> str | None:
+    """TopoNode and other CRs: status.sync-state (nested or EQL flat keys)."""
     st = _status_dict(cr)
     for key in ("sync-state", "syncState", "sync_state"):
         val = st.get(key)
+        if val is not None and str(val).strip() and not isinstance(val, (dict, list)):
+            return str(val).strip()
+    for key in ("status.sync-state", "status.syncState", "status.sync_state"):
+        val = cr.get(key)
         if val is not None and str(val).strip() and not isinstance(val, (dict, list)):
             return str(val).strip()
     return None
@@ -39,12 +48,36 @@ def sync_state(cr: dict[str, Any]) -> str | None:
 
 def oper_state(cr: dict[str, Any]) -> str | None:
     st = _status_dict(cr)
-    for key in _STATUS_PRIORITY:
+    for key in _OPER_PRIORITY:
         val = st.get(key)
         if val is not None and str(val).strip() and not isinstance(val, (dict, list)):
-            return str(val)
+            return str(val).strip()
+    for key in ("status.oper-state", "status.operState", "status.oper_state", "status.operationalState"):
+        val = cr.get(key)
+        if val is not None and str(val).strip() and not isinstance(val, (dict, list)):
+            return str(val).strip()
     return None
 
+
+
+def sync_tone(sync_val: str | None) -> str:
+    """Map sync-state text to chip/card accent tone: ok | bad | warn | neutral."""
+    text = str(sync_val or "").strip().lower()
+    if not text or text == "—":
+        return "neutral"
+    if text in {"synced", "insync", "in-sync", "in sync"}:
+        return "ok"
+    if "synced" in text and "not" not in text and "unsync" not in text:
+        return "ok"
+    if any(t in text for t in ("notsync", "not-sync", "not synced", "outsync", "outofsync", "out-of-sync", "unsync")):
+        return "bad"
+    if text.startswith("not") and "sync" in text:
+        return "bad"
+    if any(t in text for t in ("fail", "error", "critical")):
+        return "bad"
+    if any(t in text for t in ("pending", "syncing", "partial", "degraded", "unknown")):
+        return "warn"
+    return "warn"
 
 def health_badge(cr: dict[str, Any]) -> dict[str, str]:
     st = _status_dict(cr)

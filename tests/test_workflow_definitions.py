@@ -55,3 +55,16 @@ if __name__ == "__main__":
     test_format_list_display()
     test_resolve_by_kind()
     print("workflow definitions tests OK")
+
+def test_islping_does_not_resolve_to_ping_slug():
+    rows = [SAMPLE, {
+        "name": "fabrics-islping",
+        "metadata": {"name": "fabrics-islping"},
+        "spec": {
+            "namespaced": True,
+            "flowDefinitionResource": {"group": "fabrics.eda.nokia.com", "version": "v1", "kind": "IslPing"},
+        },
+    }]
+    assert resolve_workflow_definition_name("islping", rows) == "fabrics-islping"
+    assert resolve_workflow_definition_name("isl-ping", rows) == "fabrics-islping"
+

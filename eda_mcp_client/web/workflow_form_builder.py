@@ -11,10 +11,12 @@ from eda_mcp_client.web.workflow_definitions import (
 )
 
 ADDRESS_FAMILY_OPTIONS = [
-    {"value": "1", "label": "1 ??? IPv4"},
-    {"value": "2", "label": "2 ??? IPv6"},
-    {"value": "3", "label": "3 ??? Dual stack"},
+    {"value": "IPv4", "label": "IPv4"},
+    {"value": "IPv6", "label": "IPv6"},
+    {"value": "DualStack", "label": "Dual stack"},
 ]
+
+_ADDRESS_FAMILY_ALIASES = {"1": "IPv4", "2": "IPv6", "3": "DualStack", "ipv4": "IPv4", "ipv6": "IPv6", "dualstack": "DualStack"}
 
 _COMMON_META_FIELDS: list[dict[str, Any]] = [
     {
@@ -24,7 +26,7 @@ _COMMON_META_FIELDS: list[dict[str, Any]] = [
         "widget": "text",
         "required": False,
         "default": "",
-        "description": "Optional ??? auto-generated on EDA if omitted",
+        "description": "Optional — auto-generated on EDA if omitted",
     },
     {
         "name": "namespace",
@@ -62,7 +64,7 @@ _DIAGNOSTIC_EXTRA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "title": "Address family",
             "widget": "select",
             "required": False,
-            "default": "3",
+            "default": "DualStack",
             "options": ADDRESS_FAMILY_OPTIONS,
         },
         {
@@ -74,8 +76,8 @@ _DIAGNOSTIC_EXTRA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "default": "1",
         },
         {
-            "name": "interSwitchLinks",
-            "path": "spec.interSwitchLinks",
+            "name": "isls",
+            "path": "spec.isls",
             "title": "Inter-switch links",
             "widget": "isl",
             "required": False,
@@ -83,8 +85,8 @@ _DIAGNOSTIC_EXTRA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "description": "Select ISL(s) from cluster, or leave empty for all ISLs in fabric",
         },
         {
-            "name": "timeout",
-            "path": "spec.timeout",
+            "name": "timeoutSeconds",
+            "path": "spec.timeoutSeconds",
             "title": "Timeout (seconds)",
             "widget": "number",
             "required": False,
@@ -94,48 +96,58 @@ _DIAGNOSTIC_EXTRA_FIELDS: dict[str, list[dict[str, Any]]] = {
             "name": "fabric",
             "path": "spec.fabric",
             "title": "Fabric",
-            "widget": "text",
-            "required": True,
+            "widget": "fabric",
+            "required": False,
             "default": "",
+            "description": "Optional — scopes ISLs via islSelectors (fabric = name)",
+        },
+        {
+            "name": "islSelectors",
+            "path": "spec.islSelectors",
+            "title": "ISL selectors",
+            "widget": "text",
+            "required": False,
+            "default": "",
+            "description": "Label expressions, comma-separated (e.g. fabric = pod-1)",
         },
     ],
     "edgeping": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": True, "default": "leaf-1"},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "text", "required": False, "default": ""},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
+        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
     ],
     "systemping": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": True, "default": "leaf-1"},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
     ],
     "ping": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": False, "default": "leaf-1"},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": "leaf-1"},
         {"name": "destination", "path": "spec.destination", "title": "Destination", "widget": "text", "required": False, "default": "10.0.0.1"},
         {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "text", "required": False, "default": ""},
         {"name": "count", "path": "spec.count", "title": "Count", "widget": "number", "required": False, "default": "1"},
-        {"name": "timeout", "path": "spec.timeout", "title": "Timeout (seconds)", "widget": "number", "required": False, "default": "5"},
+        {"name": "timeoutSeconds", "path": "spec.timeoutSeconds", "title": "Timeout (seconds)", "widget": "number", "required": False, "default": "5"},
     ],
     "routelookup": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": True, "default": "leaf-1"},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
         {"name": "prefix", "path": "spec.prefix", "title": "Prefix", "widget": "text", "required": False, "default": "10.0.0.0/24"},
     ],
     "routetrace": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": True, "default": "leaf-1"},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
         {"name": "prefix", "path": "spec.prefix", "title": "Prefix", "widget": "text", "required": False, "default": "10.0.0.0/24"},
     ],
     "attachmentlookup": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": False, "default": ""},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "text", "required": False, "default": ""},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": ""},
+        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
     ],
     "checkdefaultbgppeers": [
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "text", "required": False, "default": ""},
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": False, "default": ""},
+        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": ""},
     ],
     "checkinterfaces": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "text", "required": False, "default": "leaf-1"},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "text", "required": False, "default": ""},
+        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": "leaf-1"},
+        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
     ],
 }
 
-# Maps MCPPromptTemplate metadata.name ??? diagnostic workflow key
+# Maps MCPPromptTemplate metadata.name → diagnostic workflow key
 DIAGNOSTIC_PROMPT_NAMES: frozenset[str] = frozenset(_DIAGNOSTIC_EXTRA_FIELDS.keys())
 
 
@@ -171,10 +183,14 @@ def resolve_workflow_definition_for_prompt(
     prompt_name: str,
     definitions: list[dict[str, Any]],
 ) -> str | None:
+    from eda_mcp_client.alarm_monitor.diagnostics import resolve_diagnostic_definition_name
+
     key = (prompt_name or "").strip().lower()
-    wf = DIAGNOSTIC_WORKFLOWS.get(key)
-    if not wf:
+    if not is_diagnostic_prompt(key):
         return None
+    resolved = resolve_diagnostic_definition_name(key, definitions)
+    if resolved:
+        return resolved
     return resolve_workflow_definition_name(key, definitions)
 
 
@@ -239,13 +255,66 @@ def _set_nested(target: dict[str, Any], path: str, value: Any) -> None:
     cur[parts[-1]] = value
 
 
+
+
+def _split_csv(text: str) -> list[str]:
+    return [p.strip() for p in (text or "").split(",") if p.strip()]
+
+
+def _normalize_address_family(val: Any) -> str | Any:
+    s = str(val or "").strip()
+    if not s:
+        return val
+    return _ADDRESS_FAMILY_ALIASES.get(s.lower(), s)
+
+
+def normalize_workflow_input_args(workflow_key: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Map friendly form/chat fields to WorkflowDefinition input CR spec."""
+    key = (workflow_key or "").strip().lower()
+    out = dict(args or {})
+    if key == "ping":
+        if out.get("destination") and not out.get("address"):
+            out["address"] = out.pop("destination")
+        if out.get("node") and not out.get("nodes"):
+            out["nodes"] = [out.pop("node")]
+        if out.get("timeout") and not out.get("timeoutSeconds"):
+            out["timeoutSeconds"] = out.pop("timeout")
+        return out
+    if key != "islping":
+        return out
+
+    if out.get("interSwitchLinks") and not out.get("isls"):
+        raw = out.pop("interSwitchLinks")
+        out["isls"] = raw if isinstance(raw, list) else _split_csv(str(raw))
+    if out.get("timeout") and not out.get("timeoutSeconds"):
+        out["timeoutSeconds"] = out.pop("timeout")
+    out.pop("node", None)
+
+    if out.get("addressFamily") is not None:
+        out["addressFamily"] = _normalize_address_family(out["addressFamily"])
+
+    selectors: list[str] = []
+    if isinstance(out.get("islSelectors"), list):
+        selectors.extend(str(x).strip() for x in out["islSelectors"] if str(x).strip())
+    elif out.get("islSelectors"):
+        selectors.extend(_split_csv(str(out.pop("islSelectors"))))
+    fabric = str(out.pop("fabric", "") or "").strip()
+    if fabric:
+        selectors.append(f"fabric = {fabric}")
+    if selectors:
+        out["islSelectors"] = selectors
+
+    if out.get("isls") and not isinstance(out["isls"], list):
+        out["isls"] = _split_csv(str(out["isls"]))
+    return out
+
 def form_values_to_workflow_args(
     prompt_name: str,
     values: dict[str, Any],
     *,
     form_schema: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Convert flat form values ??? start_workflow arguments (metadata + spec)."""
+    """Convert flat form values → start_workflow arguments (metadata + spec)."""
     schema = form_schema or schema_fields_for_prompt(prompt_name)
     by_name = _field_index(schema)
     metadata: dict[str, Any] = {}
@@ -255,11 +324,20 @@ def form_values_to_workflow_args(
     for key, raw in (values or {}).items():
         if raw is None:
             continue
+        field = by_name.get(key)
+        path = field.get("path") if field else key
+        if isinstance(raw, list):
+            list_key = path.split(".")[-1] if "." in path else key
+            if list_key in ("isls", "islSelectors", "interSwitchLinks"):
+                items = [str(x).strip() for x in raw if str(x).strip()]
+                if path.startswith("spec."):
+                    spec[path.split(".", 1)[1]] = items
+                else:
+                    flat[key] = items
+                continue
         sval = str(raw).strip()
         if sval == "":
             continue
-        field = by_name.get(key)
-        path = field.get("path") if field else key
         if path.startswith("metadata."):
             sub = path.split(".", 1)[1]
             if sub in ("labels", "annotations"):
@@ -268,13 +346,15 @@ def form_values_to_workflow_args(
                 metadata[sub] = sval if sub != "count" else sval
         elif path.startswith("spec."):
             sub = path.split(".", 1)[1]
-            if sub in ("count", "timeout", "addressFamily"):
+            if sub in ("count", "timeout", "timeoutSeconds"):
                 try:
                     spec[sub] = int(sval)
                 except ValueError:
                     spec[sub] = sval
-            elif sub == "interSwitchLinks":
+            elif sub in ("isls", "islSelectors"):
                 spec[sub] = [x.strip() for x in sval.split(",") if x.strip()]
+            elif sub == "addressFamily":
+                spec[sub] = _normalize_address_family(sval)
             else:
                 spec[sub] = sval
         else:
@@ -291,7 +371,7 @@ def form_values_to_workflow_args(
         args["annotations"] = metadata["annotations"]
     args.update(spec)
     args.update({k: v for k, v in flat.items() if k not in args})
-    return args
+    return normalize_workflow_input_args(prompt_name, args)
 
 
 def form_values_to_prompt_args(values: dict[str, Any]) -> dict[str, str]:

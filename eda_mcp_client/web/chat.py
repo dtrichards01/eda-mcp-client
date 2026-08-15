@@ -60,6 +60,7 @@ from eda_mcp_client.web.query_resolver import (
     should_route_general_chat,
     WORKFLOW_WRITE_TOOLS,
 )
+from eda_mcp_client.web.workflow_definition_executor import try_start_workflow
 from eda_mcp_client.web.transaction_args import coerce_dry_run
 from eda_mcp_client.web.tool_router import (
     LOCAL_ONLY_TOOLS,

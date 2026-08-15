@@ -1,6 +1,8 @@
 """Tests for workflow prompt form schema builder."""
 from eda_mcp_client.web.workflow_form_builder import (
+    resolve_workflow_definition_for_prompt,
     form_values_to_workflow_args,
+    normalize_workflow_input_args,
     schema_fields_for_prompt,
     is_diagnostic_prompt,
     enrich_prompt_entry,
@@ -15,29 +17,31 @@ def test_islping_schema_has_required_fields():
     assert "fabric" in names
     assert "addressFamily" in names
     assert "count" in names
-    assert "interSwitchLinks" in names
-    assert "timeout" in names
+    assert "isls" in names
+    assert "islSelectors" in names
+    assert "timeoutSeconds" in names
     af = next(f for f in fields if f["name"] == "addressFamily")
     assert af["widget"] == "select"
     assert len(af["options"]) == 3
-    assert af["default"] == "3"
+    assert af["default"] == "DualStack"
 
 
 def test_islping_form_to_workflow_args():
     args = form_values_to_workflow_args("islping", {
         "namespace": "eda",
         "fabric": "pod-1",
-        "addressFamily": "3",
+        "addressFamily": "DualStack",
         "count": "1",
-        "interSwitchLinks": "isl-1,isl-2",
-        "timeout": "5",
+        "fabric": "pod-1",
+        "isls": "isl-1,isl-2",
+        "timeoutSeconds": "5",
     })
     assert args["namespace"] == "eda"
-    assert args["fabric"] == "pod-1"
-    assert args["addressFamily"] == 3
+    assert args["islSelectors"] == ["fabric = pod-1"]
+    assert args["addressFamily"] == "DualStack"
     assert args["count"] == 1
-    assert args["timeout"] == 5
-    assert args["interSwitchLinks"] == ["isl-1", "isl-2"]
+    assert args["timeoutSeconds"] == 5
+    assert args["isls"] == ["isl-1", "isl-2"]
 
 
 def test_is_diagnostic_prompt():
@@ -59,3 +63,60 @@ def test_enrich_diagnostic_prompt_entry():
     assert entry["run_mode"] == "start_workflow"
     assert entry["workflow_definition"] == "fabrics-islping"
     assert len(entry["form_schema"]) >= 6
+
+def test_address_family_labels_clean():
+    labels = [o["label"] for o in ADDRESS_FAMILY_OPTIONS]
+    assert labels == ["IPv4", "IPv6", "Dual stack"]
+    assert "???" not in " ".join(labels)
+
+
+def test_islping_schema_fabric_optional_dropdown():
+    fields = schema_fields_for_prompt("islping")
+    fabric = next(f for f in fields if f["name"] == "fabric")
+    assert fabric["required"] is False
+    assert fabric["widget"] == "fabric"
+
+
+def test_normalize_islping_fabric_to_selector():
+    args = normalize_workflow_input_args("islping", {"namespace": "eda", "fabric": "pod-1"})
+    assert args["islSelectors"] == ["fabric = pod-1"]
+    assert "fabric" not in args
+
+EXPECTED_FORM_REQUIRED: dict[str, frozenset[str]] = {
+    "islping": frozenset({"namespace"}),
+    "edgeping": frozenset({"namespace", "node"}),
+    "ping": frozenset({"namespace"}),
+    "systemping": frozenset({"namespace", "node"}),
+    "routelookup": frozenset({"namespace", "node"}),
+    "attachmentlookup": frozenset({"namespace"}),
+    "checkdefaultbgppeers": frozenset({"namespace"}),
+    "checkinterfaces": frozenset({"namespace"}),
+}
+
+
+def test_required_flags_per_diagnostic_workflow():
+    for key, expected in EXPECTED_FORM_REQUIRED.items():
+        fields = schema_fields_for_prompt(key)
+        required = {f["name"] for f in fields if f.get("required")}
+        assert required == expected, f"{key}: got {required}, want {expected}"
+
+
+def test_islping_scope_fields_optional_in_form():
+    fields = schema_fields_for_prompt("islping")
+    optional_scope = {"fabric", "isls", "islSelectors"}
+    for name in optional_scope:
+        f = next(x for x in fields if x["name"] == name)
+        assert f["required"] is False
+
+def test_resolve_workflow_definition_for_prompt_uses_kind_match():
+    rows = [{
+        "name": "oam-ping-gvk",
+        "metadata": {"name": "oam-ping-gvk"},
+        "spec": {"flowDefinitionResource": {"group": "oam.eda.nokia.com", "version": "v1", "kind": "Ping"}},
+    }, {
+        "name": "fabrics-islping",
+        "metadata": {"name": "fabrics-islping"},
+        "spec": {"flowDefinitionResource": {"group": "fabrics.eda.nokia.com", "version": "v1", "kind": "IslPing"}},
+    }]
+    assert resolve_workflow_definition_for_prompt("islping", rows) == "fabrics-islping"
+

@@ -28,7 +28,7 @@ spec:
           You are a network automation assistant. Run the **System Ping** diagnostic
           workflow on Nokia EDA using the `start_workflow` tool (dry-run first).
 
-          Workflow key: `systemping` ??? resolve the cluster WorkflowDefinition
+          Workflow key: `systemping` — resolve the cluster WorkflowDefinition
           name via list_eda_resources(resource_type=workflowdefinition).
 
           Map user inputs to the workflow input CR:

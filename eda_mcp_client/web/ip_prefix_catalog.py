@@ -35,7 +35,11 @@ _SEED: list[dict[str, Any]] = [
     {
         "id": "srl-ipv4-rt",
         "title": "SRL · IPv4 route table",
-        "description": "Installed IPv4 routes (all NIs). Filter further on the EQL tab.",
+        "description": (
+            "Installed IPv4 routes (all NIs). Platform-specific — no normalized per-prefix route "
+            "table exists; SROS equivalents are the base and VPRN route-tables. "
+            "Filter further on the EQL tab."
+        ),
         "platform": "srl",
         "group": "installed",
         "enabled": True,
@@ -310,6 +314,202 @@ _SEED: list[dict[str, Any]] = [
         "eql": f"{_SROS}.router.tunnel-table.ipv4.tunnel",
         "view_key": "sros_tunnel_table_ipv4",
     },
+
+    # SROS CLI → EQL catalog (per-route EVPN/VPN RIB still missing — proxies marked cli_only)
+    {
+        "id": "sros-cli-evpn-ip-prefix",
+        "title": "SROS · BGP EVPN ip-prefix",
+        "description": "CLI-only: show router bgp routes evpn ip-prefix. Proxy: VPRN installed RT (no per-route EVPN RIB in EQL).",
+        "platform": "sros",
+        "group": "evpn",
+        "enabled": True,
+        "cli_only": True,
+        "eql": f"{_SROS}.service.vprn.route-table.unicast.ipv4.route",
+        "view_key": "sros_evpn_ip_prefix_routes",
+    },
+    {
+        "id": "sros-cli-evpn-ip-prefix-hunt",
+        "title": "SROS · BGP EVPN ip-prefix hunt",
+        "description": "CLI-only: show router bgp routes evpn ip-prefix hunt. No EVPN rib-in/out — same VPRN proxy + family-prefix for peer counts.",
+        "platform": "sros",
+        "group": "evpn",
+        "enabled": True,
+        "cli_only": True,
+        "eql": f"{_SROS}.service.vprn.route-table.unicast.ipv4.route",
+    },
+    {
+        "id": "sros-cli-evpn-mac",
+        "title": "SROS · BGP EVPN mac",
+        "description": "CLI-only: show router bgp routes evpn mac. Proxy: VPLS FDB (may be empty while BGP MAC RIB has routes).",
+        "platform": "sros",
+        "group": "evpn",
+        "enabled": True,
+        "cli_only": True,
+        "note_only": True,
+        "eql": f"{_SROS}.service.vpls.fdb.mac",
+    },
+    {
+        "id": "sros-cli-evpn-auto-disc",
+        "title": "SROS · BGP EVPN auto-disc",
+        "description": "CLI-only: show router bgp routes evpn auto-disc. Proxy: EVPN family-prefix counts.",
+        "platform": "sros",
+        "group": "evpn",
+        "enabled": True,
+        "cli_only": True,
+        "counter_only": True,
+        "eql": f"{_SROS}.router.bgp.neighbor.statistics.family-prefix.evpn",
+    },
+    {
+        "id": "sros-cli-evpn-all",
+        "title": "SROS · BGP EVPN routes (all)",
+        "description": "CLI-only: show router bgp routes evpn. Proxy: routes-per-family.evpn counts.",
+        "platform": "sros",
+        "group": "evpn",
+        "enabled": True,
+        "cli_only": True,
+        "counter_only": True,
+        "eql": f"{_SROS}.router.bgp.statistics.routes-per-family.evpn",
+    },
+    {
+        "id": "sros-cli-vpn-ipv4",
+        "title": "SROS · BGP vpn-ipv4",
+        "description": "CLI-only: show router bgp routes vpn-ipv4. No vpn-ipv4 under bgp.rib — family-prefix counts.",
+        "platform": "sros",
+        "group": "vpn",
+        "enabled": True,
+        "cli_only": True,
+        "counter_only": True,
+        "eql": f"{_SROS}.router.bgp.neighbor.statistics.family-prefix.vpn-ipv4",
+        "view_key": "sros_bgp_family_prefix_vpn_ipv4",
+    },
+    {
+        "id": "sros-cli-vpn-ipv4-hunt",
+        "title": "SROS · BGP vpn-ipv4 hunt",
+        "description": "CLI-only: show router bgp routes vpn-ipv4 hunt. Proxy: routes-per-family.vpn-ipv4.",
+        "platform": "sros",
+        "group": "vpn",
+        "enabled": True,
+        "cli_only": True,
+        "counter_only": True,
+        "eql": f"{_SROS}.router.bgp.statistics.routes-per-family.vpn-ipv4",
+    },
+    {
+        "id": "sros-bgp-rib-ipv4-local",
+        "title": "SROS · BGP RIB IPv4 local-rib",
+        "description": "Real path: bgp.rib.ipv4-unicast.local-rib (not EVPN/VPN).",
+        "platform": "sros",
+        "group": "bgp",
+        "enabled": True,
+        "eql": f"{_SROS}.router.bgp.rib.ipv4-unicast.local-rib.routes",
+    },
+    {
+        "id": "sros-bgp-rib-ipv4-in",
+        "title": "SROS · BGP RIB IPv4 rib-in-post",
+        "description": "Real path: IPv4-unicast rib-in-post (hunt-like for unicast only).",
+        "platform": "sros",
+        "group": "bgp",
+        "enabled": True,
+        "eql": f"{_SROS}.router.bgp.rib.ipv4-unicast.rib-in-out.rib-in-post.routes",
+    },
+    {
+        "id": "sros-bgp-rib-ipv4-out",
+        "title": "SROS · BGP RIB IPv4 rib-out-post",
+        "description": "Real path: IPv4-unicast rib-out-post.",
+        "platform": "sros",
+        "group": "bgp",
+        "enabled": True,
+        "eql": f"{_SROS}.router.bgp.rib.ipv4-unicast.rib-in-out.rib-out-post.routes",
+    },
+    {
+        "id": "srl-cli-evpn-ip-prefix",
+        "title": "SRL · BGP EVPN ip-prefix",
+        "description": "SRL T5 local-rib (CLI parity with SROS show … evpn ip-prefix).",
+        "platform": "srl",
+        "group": "evpn-rib",
+        "enabled": True,
+        "eql": _evpn("local-rib", "ip-prefix-route"),
+        "view_key": "srl_evpn_rt5_ip_prefix_local",
+    },
+    {
+        "id": "srl-cli-evpn-ip-prefix-hunt",
+        "title": "SRL · BGP EVPN ip-prefix hunt",
+        "description": "SRL T5 rib-in-post (hunt-like).",
+        "platform": "srl",
+        "group": "evpn-rib",
+        "enabled": True,
+        "eql": _evpn("rib-in-post", "ip-prefix-route"),
+        "view_key": "srl_evpn_rt5_ip_prefix_rib_in",
+    },
+    {
+        "id": "srl-cli-evpn-mac",
+        "title": "SRL · BGP EVPN mac",
+        "description": (
+            "SRL T2 MAC/IP local-rib (CLI parity). SRL-only by necessity — no SROS per-route "
+            "EVPN RIB and no normalized EVPN table."
+        ),
+        "platform": "srl",
+        "group": "evpn-rib",
+        "enabled": True,
+        "eql": _evpn("local-rib", "mac-ip-route"),
+        "view_key": "srl_evpn_rt2_mac_ip",
+    },
+    # --- normalized (.namespace.node.normal.*) route/prefix-adjacent entries ---
+    # Audited live 2026-08-13 (clab-3-tier-leaf-spine-dcgw, 12 SRL + 6 SROS).
+    # There is NO normalized per-prefix route table — only counts. Kept here so
+    # the cross-platform option is visible next to the platform-specific ones.
+    {
+        "id": "normal-fabric-active-routes",
+        "title": "Normalized · fabric active-route count (SRL + SROS)",
+        "description": (
+            "COUNTER-ONLY but covers both platforms: active-routes per node/fabric/router "
+            "(18 rows across 12 SRL + 6 SROS). Use platform route tables for per-prefix rows."
+        ),
+        "platform": "normal",
+        "group": "installed",
+        "enabled": True,
+        "counter_only": True,
+        "eql": ".namespace.node.normal.fabrics_eda_nokia_com.v1.fabric.statistics",
+    },
+    {
+        "id": "normal-router-route-count",
+        "title": "Normalized · router active-route count (SRL rows only)",
+        "description": (
+            "COUNTER-ONLY and SRL-only in practice: ipv4/ipv6ActiveRoutes per vnet router. "
+            "SROS VPRNs carry routes but return no rows — use the SROS VPRN route-table."
+        ),
+        "platform": "normal",
+        "group": "installed",
+        "enabled": True,
+        "counter_only": True,
+        "eql": ".namespace.node.normal.services_eda_nokia_com.v2.router.statistics",
+    },
+    {
+        "id": "normal-interconnect-route-count",
+        "title": "Normalized · DCI interconnect route count (SROS rows only)",
+        "description": (
+            "COUNTER-ONLY: routerinterconnect active-route counts. SROS-only here because DCI "
+            "interconnects live on the dc-gw-* nodes; SRL coverage untested, not disproven."
+        ),
+        "platform": "normal",
+        "group": "installed",
+        "enabled": True,
+        "counter_only": True,
+        "eql": ".namespace.node.normal.services_eda_nokia_com.v2.routerinterconnect.statistics",
+    },
+    {
+        "id": "normal-bd-mac-count",
+        "title": "Normalized · bridge-domain MAC count (SRL rows only)",
+        "description": (
+            "COUNTER-ONLY and SRL-only in practice: activeEntries/totalEntries per bd + vnet. "
+            "SROS VPLS services are up yet return no rows here."
+        ),
+        "platform": "normal",
+        "group": "note",
+        "enabled": True,
+        "counter_only": True,
+        "eql": ".namespace.node.normal.services_eda_nokia_com.v2.bridgedomain.statistics",
+    },
+
 ]
 
 
@@ -497,27 +697,35 @@ def ip_prefix_catalog_suggestions(
         elif re.search(r"\b(?:sros|sr[\s-]?os|timos|dc-gw|dcgw)\b", q):
             plat = "sros"
 
+    from eda_mcp_client.web.eql_filters import build_view_eql, parse_query_filters, prepare_eql_for_execution
+    from eda_mcp_client.web.eql_views import VIEWS_BY_KEY
+
+    filt = parse_query_filters(query).to_dict()
     out: list[dict[str, Any]] = []
     for opt in list_entries(platform=plat, enabled_only=enabled_only):
+        view_key = opt.get("view_key")
+        if view_key and view_key in VIEWS_BY_KEY:
+            view = VIEWS_BY_KEY[view_key]
+            eql = prepare_eql_for_execution(build_view_eql(view, filt))
+            args: dict[str, Any] = {"view": view_key, "filters": filt}
+        else:
+            eql = prepare_eql_for_execution(opt["eql"])
+            args = {"eql": eql}
         item: dict[str, Any] = {
-            "key": opt.get("view_key") or opt["eql"],
+            "key": view_key or opt["eql"],
             "label": opt["title"],
             "description": opt["description"],
             "reason": opt["description"],
             "surface": f"namespace_node_{opt['platform']}",
             "kind": opt.get("group") or "general",
             "platform": opt["platform"],
-            "eql": opt["eql"],
+            "eql": eql,
             "id": opt["id"],
             "counter_only": bool(opt.get("counter_only")),
             "cli_only": bool(opt.get("cli_only")),
             "note_only": bool(opt.get("note_only")),
-            "tool": "query_eda_view" if opt.get("view_key") else "run_eda_eql",
-            "arguments": (
-                {"view": opt["view_key"], "filters": {}}
-                if opt.get("view_key")
-                else {"eql": opt["eql"]}
-            ),
+            "tool": "query_eda_view" if view_key else "run_eda_eql",
+            "arguments": args,
         }
         out.append(item)
         if limit is not None and len(out) >= limit:

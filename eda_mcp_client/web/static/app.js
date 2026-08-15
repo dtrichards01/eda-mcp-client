@@ -1726,6 +1726,19 @@ async function loadPromptNamespaces() {
   return cachedNamespaces;
 }
 
+
+async function loadPromptNodeOptions(namespace) {
+  const ns = namespace || "eda";
+  const data = await api(`/api/prompts/options?field=node&namespace=${encodeURIComponent(ns)}`);
+  return (data && data.options) ? data.options : [];
+}
+
+async function loadPromptFabricOptions(namespace) {
+  const ns = namespace || "eda";
+  const data = await api(`/api/prompts/options?field=fabric&namespace=${encodeURIComponent(ns)}`);
+  return (data && data.options) ? data.options : [];
+}
+
 async function loadIslOptions(namespace) {
   const ns = namespace || "eda";
   const data = await api(`/api/prompts/options?field=isl&namespace=${encodeURIComponent(ns)}`);
@@ -1754,35 +1767,61 @@ function syncPromptArgsFromWizard() {
   if (ta) ta.value = JSON.stringify(collectFormValues(), null, 2);
 }
 
+function promptFieldLabel(title, required) {
+  return `${escapeHtml(title)}${required ? " <span class=\"required-asterisk\">*</span>" : ""}`;
+}
+
 async function renderFormField(field, container, namespace) {
   const label = document.createElement("label");
-  label.className = field.required ? "req" : "";
   const title = field.title || field.name;
+  const labelHtml = promptFieldLabel(title, field.required);
   const hint = field.description ? `<span class="field-hint">${escapeHtml(field.description)}</span>` : "";
   const def = field.default != null ? String(field.default) : "";
 
   if (field.widget === "namespace") {
     const ns = await loadPromptNamespaces();
     const opts = ns.map((n) => `<option value="${escapeHtml(n)}"${n === def ? " selected" : ""}>${escapeHtml(n)}</option>`).join("");
-    label.innerHTML = `${escapeHtml(title)}<select data-arg="${escapeHtml(field.name)}" data-widget="namespace">${opts}</select>${hint}`;
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="namespace">${opts}</select>${hint}`;
   } else if (field.widget === "select" && field.options) {
     const opts = field.options.map((o) => {
       const v = o.value != null ? o.value : o;
       const lbl = o.label != null ? o.label : o;
       return `<option value="${escapeHtml(String(v))}"${String(v) === def ? " selected" : ""}>${escapeHtml(String(lbl))}</option>`;
     }).join("");
-    label.innerHTML = `${escapeHtml(title)}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
+  } else if (field.widget === "fabric") {
+    const fabrics = await loadPromptFabricOptions(namespace);
+    const opts = ['<option value="">— select fabric —</option>']
+      .concat(fabrics.map((o) => {
+        const v = o.value || o.label || o;
+        const lbl = o.label || v;
+        const sel = def && String(v) === def ? " selected" : "";
+        return `<option value="${escapeHtml(String(v))}"${sel}>${escapeHtml(String(lbl))}</option>`;
+      }))
+      .join("");
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
+  } else if (field.widget === "node") {
+    const nodes = await loadPromptNodeOptions(namespace);
+    const opts = ['<option value="">— select node —</option>']
+      .concat(nodes.map((o) => {
+        const v = o.value || o.label || o;
+        const lbl = o.label || v;
+        const sel = def && String(v) === def ? " selected" : "";
+        return `<option value="${escapeHtml(String(v))}"${sel}>${escapeHtml(String(lbl))}</option>`;
+      }))
+      .join("");
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
   } else if (field.widget === "isl") {
     const isls = await loadIslOptions(namespace);
     const opts = isls.map((o) => {
       const v = o.value || o.label || o;
       return `<option value="${escapeHtml(String(v))}">${escapeHtml(String(o.label || v))}</option>`;
     }).join("");
-    label.innerHTML = `${escapeHtml(title)}<select data-arg="${escapeHtml(field.name)}" multiple>${opts}</select>${hint}`;
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" multiple>${opts}</select>${hint}`;
   } else if (field.widget === "number") {
-    label.innerHTML = `${escapeHtml(title)}<input type="number" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" />${hint}`;
+    label.innerHTML = `${labelHtml}<input type="number" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" />${hint}`;
   } else {
-    label.innerHTML = `${escapeHtml(title)}<input type="text" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" placeholder="${field.required ? "required" : "optional"}" />${hint}`;
+    label.innerHTML = `${labelHtml}<input type="text" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" placeholder="${field.required ? "required" : "optional"}" />${hint}`;
   }
   container.appendChild(label);
   label.querySelectorAll("input,select").forEach((inp) => {
@@ -1792,7 +1831,7 @@ async function renderFormField(field, container, namespace) {
   if (field.widget === "namespace") {
     const sel = label.querySelector("select");
     if (sel) sel.addEventListener("change", async () => {
-      const islSel = container.querySelector('[data-arg="interSwitchLinks"]');
+      const islSel = container.querySelector('[data-arg="isls"], [data-arg="interSwitchLinks"]');
       if (!islSel) return;
       const isls = await loadIslOptions(sel.value);
       islSel.innerHTML = isls.map((o) => `<option value="${escapeHtml(o.value || o.label)}">${escapeHtml(o.label || o.value)}</option>`).join("");
@@ -1828,7 +1867,7 @@ function selectPromptEntry(entry, li) {
   if (li) li.classList.add("active");
   $("#prompt-title").textContent = entry.title || listItemLabel(entry);
   const mode = entry.run_mode || "run_eda_prompt";
-  const wf = entry.workflow_definition ? ` ??? ${entry.workflow_definition}` : "";
+  const wf = entry.workflow_definition ? ` → ${entry.workflow_definition}` : "";
   $("#prompt-desc").textContent = `${entry.description || ""} (${mode}${wf})`.trim();
   buildPromptWizardFields(entry);
   const isWorkflow = mode === "start_workflow";
@@ -1853,7 +1892,7 @@ $("#run-prompt").onclick = async () => {
     const mode = selectedWizardEntry.run_mode || "run_eda_prompt";
     if (mode === "start_workflow") {
       const defName = selectedWizardEntry.workflow_definition || selectedWizardEntry.name;
-      showOutput(`Starting ${defName} (dry-run)???`);
+      showOutput(`Starting ${defName} (dry-run)…`);
       const result = await api("/api/tools/call", {
         method: "POST",
         body: JSON.stringify({
@@ -1867,7 +1906,7 @@ $("#run-prompt").onclick = async () => {
       }
       await showToolOutput("start_workflow", result, false);
     } else {
-      showOutput(`Running prompt ${selectedWizardEntry.name}???`);
+      showOutput(`Running prompt ${selectedWizardEntry.name}…`);
       const result = await api("/api/tools/call", {
         method: "POST",
         body: JSON.stringify({
@@ -2600,13 +2639,37 @@ function mergePromptCatalog(live) {
   const byName = new Map(FALLBACK_MCP_PROMPTS.map((p) => [p.name, { ...p, arguments: [...(p.arguments || [])] }]));
   for (const p of live || []) {
     const prev = byName.get(p.name) || { name: p.name, arguments: [] };
+    const runMode = p._runMode || p.run_mode;
+    const wfDef = p._workflowDefinition || p.workflow_definition;
     byName.set(p.name, {
       ...prev,
       ...p,
+      _runMode: runMode || prev._runMode || prev.run_mode,
+      _workflowDefinition: wfDef || prev._workflowDefinition || prev.workflow_definition,
       arguments: (p.arguments && p.arguments.length) ? p.arguments : (prev.arguments || []),
     });
   }
   return [...byName.values()];
+}
+
+
+function promptCatalogEntryToAutocomplete(entry) {
+  const schema = entry.form_schema || entry.arguments || [];
+  const args = (entry.arguments && entry.arguments.length)
+    ? entry.arguments
+    : schema.map((f) => ({
+        name: f.name,
+        required: !!f.required,
+        description: f.description || f.title || "",
+      }));
+  return {
+    name: entry.name,
+    description: entry.description || entry.title || "",
+    arguments: args,
+    _workflowDefinition: entry.workflow_definition,
+    _runMode: entry.run_mode,
+    _source: entry.source || "mcp-prompt",
+  };
 }
 
 async function ensureMcpPrompts() {
@@ -2614,6 +2677,7 @@ async function ensureMcpPrompts() {
   try {
     const wiz = await ensurePromptCatalog().catch(() => null);
     if (wiz) {
+      const serverPrompts = (wiz.prompts || wiz.mcp_prompts || []).map(promptCatalogEntryToAutocomplete);
       const wfEntries = (wiz.diagnostic_workflows || []).map((w) => ({
         name: w.key || w.name,
         description: `${w.title || w.name} (WorkflowDefinition: ${w.name})`,
@@ -2621,16 +2685,18 @@ async function ensureMcpPrompts() {
         _workflowDefinition: w.name,
         _source: "workflow-definition",
       }));
-      cachedMcpPrompts = mergePromptCatalog([...(wiz.mcp_prompts || []), ...wfEntries]);
+      cachedMcpPrompts = mergePromptCatalog([...serverPrompts, ...wfEntries]);
       return cachedMcpPrompts;
     }
     const wf = await api("/api/workflows");
     const live = (wf && wf.prompts) ? wf.prompts : await api("/api/prompts");
-    cachedMcpPrompts = mergePromptCatalog(Array.isArray(live) ? live : []);
+    const rows = Array.isArray(live) ? live : (live && live.prompts) ? live.prompts : [];
+    cachedMcpPrompts = mergePromptCatalog(rows.map((p) => promptCatalogEntryToAutocomplete(p)));
   } catch (_) {
     try {
       const live = await api("/api/prompts");
-      cachedMcpPrompts = mergePromptCatalog(Array.isArray(live) ? live : []);
+      const rows = Array.isArray(live) ? live : (live && live.prompts) ? live.prompts : [];
+      cachedMcpPrompts = mergePromptCatalog(rows.map((p) => promptCatalogEntryToAutocomplete(p)));
     } catch (_2) {
       cachedMcpPrompts = mergePromptCatalog([]);
     }
@@ -2935,8 +3001,102 @@ function acceptPromptSuggest() {
   }
   const active = list.querySelector("li.active[data-name]") || list.querySelector("li[data-name]");
   if (!active?.dataset.name) return false;
+  const input = $("#chat-input");
+  const cursor = input?.selectionStart ?? input?.value.length ?? 0;
+  if (input && getDiagnosticPhraseState(input.value, cursor)) {
+    applyDiagnosticPhraseSuggestion(active.dataset.name);
+    return true;
+  }
   applyPromptSuggestion(active.dataset.name);
   return true;
+}
+
+
+const DIAGNOSTIC_WORKFLOW_KEYS = [
+  "edgeping", "systemping", "routelookup", "attachmentlookup",
+  "checkdefaultbgppeers", "ping", "checkinterfaces", "islping",
+];
+
+const DIAGNOSTIC_CHAT_ALIASES = [
+  ["isl ping", "islping"], ["isl-ping", "islping"],
+  ["edge ping", "edgeping"], ["edge-ping", "edgeping"],
+  ["system ping", "systemping"], ["system-ping", "systemping"],
+  ["route lookup", "routelookup"], ["route-lookup", "routelookup"],
+  ["attachment lookup", "attachmentlookup"], ["attachment-lookup", "attachmentlookup"],
+  ["check default bgp peers", "checkdefaultbgppeers"], ["check bgp", "checkdefaultbgppeers"],
+  ["check interfaces", "checkinterfaces"], ["check interface", "checkinterfaces"],
+  ["ping", "ping"],
+];
+
+function isDiagnosticPromptCatalogEntry(p) {
+  return p._runMode === "start_workflow" || p.run_mode === "start_workflow"
+    || p._source === "workflow-definition" || p._workflowDefinition || p.workflow_definition;
+}
+
+function diagnosticAutocompleteEntries() {
+  const names = new Set();
+  const out = [];
+  const add = (entry) => {
+    const n = (entry.name || "").toLowerCase();
+    if (!n || names.has(n)) return;
+    names.add(n);
+    out.push(entry);
+  };
+  for (const p of cachedMcpPrompts) {
+    if (isDiagnosticPromptCatalogEntry(p)) add(p);
+  }
+  for (const key of DIAGNOSTIC_WORKFLOW_KEYS) {
+    if (names.has(key)) continue;
+    const cached = cachedMcpPrompts.find((p) => (p.name || "").toLowerCase() === key);
+    add(cached || { name: key, description: key, arguments: [], _runMode: "start_workflow" });
+  }
+  for (const [phrase, key] of DIAGNOSTIC_CHAT_ALIASES) {
+    if (names.has(key)) continue;
+    add({ name: key, description: phrase.replace(/-/g, " "), arguments: [], _runMode: "start_workflow" });
+  }
+  return out;
+}
+
+function getDiagnosticPhraseState(text, cursor) {
+  const before = text.slice(0, cursor);
+  if (/(?:^|\s)run(?:\s+prompt)?\s/i.test(before)) return null;
+  let q = before.trimStart();
+  const leading = before.length - q.length;
+  q = q.replace(/^(?:please\s+)?(?:run|execute|start|trigger|do|perform)\s+(?:the\s+)?(?:diagnostic\s+)?(?:workflow\s+)?/i, "").trimStart();
+  const bodyStart = leading + (before.slice(leading).length - q.length);
+  if (!q) return null;
+  const entries = diagnosticAutocompleteEntries();
+  let best = null;
+  for (const entry of entries) {
+    const n = (entry.name || "").toLowerCase();
+    if (q.toLowerCase().startsWith(n) || n.startsWith(q.toLowerCase())) {
+      if (!best || n.length > best.matchLen) best = { entry, matchLen: n.length };
+    }
+  }
+  for (const [alias, key] of DIAGNOSTIC_CHAT_ALIASES) {
+    const norm = alias.toLowerCase();
+    if (q.toLowerCase().startsWith(norm) || norm.startsWith(q.toLowerCase())) {
+      const entry = entries.find((e) => (e.name || "").toLowerCase() === key) || { name: key, arguments: [], _runMode: "start_workflow" };
+      if (!best || norm.length > best.matchLen) best = { entry, matchLen: norm.length };
+    }
+  }
+  if (!best) return null;
+  return { query: q.toLowerCase(), replaceStart: bodyStart, replaceEnd: bodyStart + q.length, entry: best.entry };
+}
+
+function applyDiagnosticPhraseSuggestion(name) {
+  const input = $("#chat-input");
+  if (!input) return;
+  const cursor = input.selectionStart ?? input.value.length;
+  const st = getDiagnosticPhraseState(input.value, cursor);
+  if (!st) return;
+  const rest = input.value.slice(st.replaceEnd);
+  const insert = `${name} `;
+  input.value = input.value.slice(0, st.replaceStart) + insert + rest;
+  const pos = st.replaceStart + insert.length;
+  input.setSelectionRange(pos, pos);
+  input.focus();
+  setTimeout(() => updatePromptSuggest().catch(() => {}), 0);
 }
 
 async function updatePromptSuggest() {
@@ -2944,6 +3104,17 @@ async function updatePromptSuggest() {
   if (!input) return;
   const cursor = input.selectionStart ?? input.value.length;
   await ensureMcpPrompts();
+  const diagStEarly = getDiagnosticPhraseState(input.value, cursor);
+  if (diagStEarly) {
+    const entries = diagnosticAutocompleteEntries().filter((p) => {
+      const n = (p.name || "").toLowerCase();
+      const q = diagStEarly.query || "";
+      return !q || n.includes(q) || n.startsWith(q) || q.startsWith(n);
+    });
+    promptSuggestIndex = entries.length ? 0 : -1;
+    renderPromptSuggest(entries, "Diagnostic workflow — prefetch on send");
+    return;
+  }
   if (!cachedMcpPrompts.length) {
     hidePromptSuggest();
     return;
@@ -3243,6 +3414,135 @@ function shouldShowVlanId(c) {
 }
 
 
+
+function crListSupportsCompare(display) {
+  if (!display || display.type !== "cr_list_cards") return false;
+  if (display.compare_mode) return true;
+  const cards = display.cards || [];
+  if (!cards.length) return false;
+  return cards.every((c) => {
+    const rt = String(c.resource_type || "").toLowerCase();
+    const kind = String(c.kind || "").toLowerCase().replace(/\s+/g, "");
+    return rt === "toponode" || kind === "toponode";
+  });
+}
+
+function crListItemKey(item) {
+  return item.compare_key || `TopoNode:${item.namespace || "?"}/${item.name || "?"}`;
+}
+
+function nodeCompareCounts(item) {
+  const summary = item.compare_summary || {};
+  const fields = summary.fields || {};
+  return {
+    name: item.name || "—",
+    namespace: fields.namespace || item.namespace || "—",
+    sync_state: fields.sync_state || item.sync_state || "—",
+    oper_state: fields.oper_state || item.oper_state || "—",
+    platform: fields.platform || item.platform || "—",
+    role: fields.role || item.role || "—",
+    node_state: fields.node_state || item.node_state || "—",
+    address: fields.address || item.address || "—",
+    health: (item.health || {}).label || "—",
+    oper: operSummaryText(summary.oper || {}),
+  };
+}
+
+const NODE_DIFF_FIELDS = [
+  { key: "namespace", label: "Namespace" },
+  { key: "sync_state", label: "Sync state" },
+  { key: "oper_state", label: "Oper state" },
+  { key: "platform", label: "Platform" },
+  { key: "role", label: "Role" },
+  { key: "node_state", label: "Node state" },
+  { key: "address", label: "Address" },
+  { key: "health", label: "Health" },
+  { key: "oper", label: "Oper summary" },
+];
+
+function renderCrListComparePanel(items, selectedKeys) {
+  const panel = document.createElement("div");
+  panel.className = "card-compare-panel cr-list-compare-panel hidden";
+  const headers = ["Node", "Namespace", "Sync", "Oper", "Platform", "Role", "Node state", "Address", "Health"];
+  const rows = items.filter((item) => selectedKeys.has(crListItemKey(item))).map((item) => {
+    const c = nodeCompareCounts(item);
+    const badge = renderHealthBadge(item.health);
+    return [c.name, c.namespace, c.sync_state, c.oper_state, c.platform, c.role, c.node_state, c.address, badge || c.health];
+  });
+  panel.appendChild(renderCompareTable(headers, rows));
+  return panel;
+}
+
+function renderCrListDiffPanel(items, selectedKeys) {
+  const selected = items.filter((item) => selectedKeys.has(crListItemKey(item)));
+  const wrap = document.createElement("div");
+  wrap.className = "card-diff-panel-wrap hidden";
+  wrap.appendChild(renderDiffPanel(NODE_DIFF_FIELDS, selected, nodeCompareCounts));
+  return wrap;
+}
+
+function refreshCrListComparePanel(root) {
+  const state = getCardCompareState(root);
+  const items = root._crListData || [];
+  const oldCompare = root.querySelector(".cr-list-compare-panel");
+  if (!oldCompare) return;
+  const panel = renderCrListComparePanel(items, state.compare);
+  panel.classList.toggle("hidden", !state.compareView || state.compare.size < 2);
+  oldCompare.replaceWith(panel);
+  const diffPanel = renderCrListDiffPanel(items, state.compare);
+  diffPanel.classList.toggle("hidden", !state.compareView || !state.diffView || state.compare.size < 2);
+  mountDiffPanel(root, diffPanel, ".cr-list-compare-panel");
+}
+
+function applyCrListCardLayout(root) {
+  applyCardCompareLayout(root, {
+    classPrefix: "cr-list",
+    rootClass: "cr-list-cards",
+    cardSelector: ".cr-list-card",
+    itemKeyAttr: "data-cr-list-key",
+    refreshComparePanel: refreshCrListComparePanel,
+  });
+}
+
+
+function isTopoNodeCrListItem(item) {
+  const rt = String(item?.resource_type || "").toLowerCase();
+  const kind = String(item?.kind || "").toLowerCase().replace(/\s+/g, "");
+  return rt === "toponode" || kind === "toponode";
+}
+
+function crListSyncAccent(item) {
+  if (item?.sync_accent) return item.sync_accent;
+  if (item?.node_state_box?.tone) return item.node_state_box.tone;
+  const syncChip = (item?.chips || []).find((c) => String(c?.label || "").toLowerCase() === "sync");
+  if (syncChip?.tone) return syncChip.tone;
+  const level = item?.health?.level;
+  if (level === "healthy") return "ok";
+  if (level === "unhealthy") return "bad";
+  if (level === "degraded") return "warn";
+  return "neutral";
+}
+
+function crListShouldShowHealthBadge(item) {
+  if (isTopoNodeCrListItem(item)) return false;
+  return !crListHasOperStateChip(item);
+}
+
+function renderNodeStateBox(box) {
+  if (!box) return null;
+  const el = document.createElement("div");
+  el.className = `node-state-box tone-${box.tone || "neutral"}`;
+  const label = document.createElement("span");
+  label.className = "node-state-box-label";
+  label.textContent = box.label || "Node state";
+  const value = document.createElement("span");
+  value.className = "node-state-box-value";
+  value.textContent = box.value || "—";
+  el.appendChild(label);
+  el.appendChild(value);
+  return el;
+}
+
 function crListHasOperStateChip(item) {
   return (item?.chips || []).some((c) => {
     const label = String(c?.label || "").toLowerCase();
@@ -3259,16 +3559,20 @@ function renderHealthBadge(health) {
   return span;
 }
 
-function renderStatusChips(chips) {
+function renderStatusChips(chips, { excludeSync = false } = {}) {
   if (!chips?.length) return null;
   const row = document.createElement("div");
   row.className = "status-chip-row";
   chips.forEach((c) => {
+    if (excludeSync && String(c?.label || "").toLowerCase() === "sync") return;
     const chip = document.createElement("span");
-    chip.className = `status-chip tone-${c.tone || "neutral"}`;
+    const classes = [`status-chip`, `tone-${c.tone || "neutral"}`];
+    if (c.prominent) classes.push("sync-chip", "prominent");
+    chip.className = classes.join(" ");
     chip.textContent = `${c.label}: ${c.value}`;
     row.appendChild(chip);
   });
+  if (!row.childElementCount) return null;
   return row;
 }
 
@@ -4146,20 +4450,54 @@ function renderResourceCards(display) {
 
 function renderCrListCards(display) {
   if (!display || display.type !== "cr_list_cards") return null;
+  const compareEnabled = crListSupportsCompare(display);
   const root = document.createElement("div");
   root.className = "service-cards cr-list-cards drill-host";
   root._crListDisplay = display;
+  root._crListData = display.all_cards || display.cards || [];
 
-  const toolbar = document.createElement("div");
-  toolbar.className = "cr-list-toolbar card-compare-toolbar";
-  const hint = document.createElement("span");
-  hint.className = "card-toolbar-hint";
-  const total = display.total_count || (display.cards || []).length;
-  const shown = display.shown_count || (display.cards || []).length;
-  hint.textContent = display.truncated
-    ? `Showing ${shown} of ${total}. Filter below or show all.`
-    : `${total} resource(s). Filter by name or click View detail.`;
-  toolbar.appendChild(hint);
+  let toolbar;
+  if (compareEnabled) {
+    toolbar = createCompareToolbar(root, {
+      classPrefix: "cr-list",
+      hint: "Select 2+ nodes to compare",
+      onCompare: () => {
+        const state = getCardCompareState(root);
+        if (state.compare.size < 2) return;
+        state.compareView = true;
+        state.diffView = false;
+        applyCrListCardLayout(root);
+      },
+      onBack: () => {
+        const state = getCardCompareState(root);
+        state.compareView = false;
+        state.diffView = false;
+        applyCrListCardLayout(root);
+      },
+      onRunDiff: () => {
+        const state = getCardCompareState(root);
+        state.diffView = !state.diffView;
+        applyCrListCardLayout(root);
+        if (state.diffView) {
+          requestAnimationFrame(() => {
+            root.querySelector(".card-diff-panel-wrap:not(.hidden)")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          });
+        }
+      },
+    });
+    toolbar.classList.add("cr-list-toolbar");
+  } else {
+    toolbar = document.createElement("div");
+    toolbar.className = "cr-list-toolbar card-compare-toolbar";
+    const hint = document.createElement("span");
+    hint.className = "card-toolbar-hint";
+    const total = display.total_count || (display.cards || []).length;
+    const shown = display.shown_count || (display.cards || []).length;
+    hint.textContent = display.truncated
+      ? `Showing ${shown} of ${total}. Filter below or show all.`
+      : `${total} resource(s). Filter by name or click View detail.`;
+    toolbar.appendChild(hint);
+  }
   const filterInput = document.createElement("input");
   filterInput.type = "search";
   filterInput.className = "cr-list-filter";
@@ -4170,11 +4508,12 @@ function renderCrListCards(display) {
     const showAllBtn = document.createElement("button");
     showAllBtn.type = "button";
     showAllBtn.className = "card-toolbar-btn cr-list-show-all-btn";
-    showAllBtn.textContent = `Show all ${total}`;
+    showAllBtn.textContent = `Show all ${display.total_count || (display.cards || []).length}`;
     showAllBtn.addEventListener("click", () => {
       display.cards = display.all_cards || display.cards;
       display.truncated = false;
       display.shown_count = display.cards.length;
+      root._crListData = display.cards;
       const parent = root.parentElement;
       const fresh = renderCrListCards(display);
       if (parent && fresh) parent.replaceChild(fresh, root);
@@ -4183,6 +4522,11 @@ function renderCrListCards(display) {
   }
   root.appendChild(toolbar);
 
+  if (compareEnabled) {
+    root.appendChild(renderCrListComparePanel(root._crListData, new Set()));
+    root.appendChild(renderCrListDiffPanel(root._crListData, new Set()));
+  }
+
   const grid = document.createElement("div");
   grid.className = "cr-list-cards-grid resource-cards-grid";
   root.appendChild(grid);
@@ -4190,11 +4534,24 @@ function renderCrListCards(display) {
   function paintCards(items) {
     grid.innerHTML = "";
     for (const item of items) {
+      const itemKey = compareEnabled ? crListItemKey(item) : null;
       const card = document.createElement("article");
       card.className = "service-card cr-list-card";
+      if (isTopoNodeCrListItem(item)) {
+        const accent = crListSyncAccent(item);
+        if (accent && accent !== "neutral") card.classList.add(`sync-accent-${accent}`);
+      }
       card.dataset.resourceName = (item.name || "").toLowerCase();
+      if (itemKey) card.dataset.crListKey = itemKey;
       const header = document.createElement("header");
       header.className = "resource-detail-header";
+      if (isTopoNodeCrListItem(item)) header.classList.add("cr-list-node-header");
+      if (compareEnabled) {
+        header.appendChild(createCompareCheckbox(root, itemKey, {
+          classPrefix: "cr-list",
+          onChange: () => applyCrListCardLayout(root),
+        }));
+      }
       const titleWrap = document.createElement("div");
       titleWrap.className = "resource-detail-title-wrap";
       const title = document.createElement("h4");
@@ -4206,12 +4563,18 @@ function renderCrListCards(display) {
       titleWrap.appendChild(title);
       titleWrap.appendChild(meta);
       header.appendChild(titleWrap);
-      // Skip header health badge when oper-state is already in status chips.
-      if (!crListHasOperStateChip(item)) {
+      if (crListShouldShowHealthBadge(item)) {
         const badge = renderHealthBadge(item.health);
         if (badge) header.appendChild(badge);
       }
       card.appendChild(header);
+      const nodeStateBox = isTopoNodeCrListItem(item) ? item.node_state_box : null;
+      if (nodeStateBox) {
+        const stateRow = document.createElement("div");
+        stateRow.className = "cr-list-node-state-row";
+        stateRow.appendChild(renderNodeStateBox(nodeStateBox));
+        card.appendChild(stateRow);
+      }
       const chips = renderStatusChips(item.chips);
       if (chips) {
         chips.className = "status-chip-grid";
@@ -4253,6 +4616,11 @@ function renderCrListCards(display) {
     }
     paintCards(pool.filter((item) => String(item.name || "").toLowerCase().includes(q)));
   });
+
+  if (compareEnabled) {
+    getCardCompareState(root);
+    applyCrListCardLayout(root);
+  }
   return root;
 }
 

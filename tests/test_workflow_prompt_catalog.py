@@ -29,3 +29,16 @@ def test_list_routes_mcp_prompts():
 def test_run_prefix_prefetch():
     calls = plan_prompt_prefetch("run edgeping leaf-1")
     assert calls and calls[0]["name"] == "start_workflow"
+
+
+def test_islping_pod_prefetch():
+    calls = plan_diagnostic_workflow_prefetch("islping pod-1")
+    assert calls
+    assert calls[0]["name"] == "start_workflow"
+    assert calls[0]["arguments"]["name"] == "islping"
+    assert calls[0]["arguments"]["arguments"].get("fabric") == "pod-1"
+
+
+def test_islping_run_fabric_kv_prefetch():
+    calls = plan_prompt_prefetch("run islping fabric=pod-1")
+    assert calls and calls[0]["name"] == "start_workflow"

@@ -1,5 +1,7 @@
 # Testing Guide
 
+See also [INSTALL.md](INSTALL.md) and [LLM_CONFIGURATION.md](LLM_CONFIGURATION.md) for setup and chat LLM config.
+
 This document describes the test suite for **eda-mcp-client**, how to run tests, mock patterns, and regression tests for the double-transaction fix.
 
 ## Quick Start

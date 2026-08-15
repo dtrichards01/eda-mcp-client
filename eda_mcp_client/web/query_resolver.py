@@ -873,18 +873,42 @@ def plan_service_field_followup(query: str, prior_messages: list[dict] | None) -
 
 
 def plan_list_with_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
-    """Follow-up: show interfaces → for leaf-1 (reuse prior CR list type)."""
+    """Follow-up: show interfaces ? for leaf-1 (reuse prior CR list type)."""
     from eda_mcp_client.web.resource_context import (
         is_node_only_followup,
+        is_show_instance_followup,
         list_cr_from_conversation,
         node_from_followup,
+        show_instance_from_followup,
     )
 
     q = (query or "").strip()
-    if not is_node_only_followup(q):
-        return None
     cr = list_cr_from_conversation(prior_messages)
     if not cr:
+        return None
+
+    if cr.key == "toponode":
+        if not is_node_only_followup(q):
+            return None
+        name = node_from_followup(q)
+        if not name:
+            return None
+        return PrefetchPlan(tool_calls=[{
+            "id": f"auto-{cr.key}-name",
+            "name": "list_eda_resources",
+            "arguments": {"resource_type": cr.key, "name": name},
+        }])
+
+    if is_show_instance_followup(q):
+        node = show_instance_from_followup(q)
+        if node:
+            return PrefetchPlan(tool_calls=[{
+                "id": f"auto-{cr.key}-node",
+                "name": "list_eda_resources",
+                "arguments": {"resource_type": cr.key, "node": node},
+            }])
+
+    if not is_node_only_followup(q):
         return None
     node = node_from_followup(q)
     if not node:
@@ -894,6 +918,7 @@ def plan_list_with_context(query: str, prior_messages: list[dict] | None) -> Pre
         "name": "list_eda_resources",
         "arguments": {"resource_type": cr.key, "node": node},
     }])
+
 
 def plan_cr_detail_from_context(query: str, prior_messages: list[dict] | None) -> PrefetchPlan | None:
     from eda_mcp_client.web.cr_detail import plan_cr_detail_from_context as _plan
@@ -1182,6 +1207,7 @@ def is_eda_query(query: str, prior_messages: list[dict] | None = None) -> bool:
         or plan_detail_with_context(qn, prior_messages)
         or plan_combine_from_context(qn, prior_messages)
         or plan_list_with_context(qn, prior_messages)
+        or plan_cr_detail_from_context(qn, prior_messages)
     ):
         return True
 

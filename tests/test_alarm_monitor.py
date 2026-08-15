@@ -116,7 +116,9 @@ class WorkflowResolutionTests(unittest.TestCase):
 
     def test_validate_required_inputs(self):
         missing = validate_workflow_args("islping", {"namespace": "eda"})
-        self.assertIn("fabric", missing)
+        self.assertIn("fabric|isls|islSelectors", missing)
+        ok = validate_workflow_args("islping", {"namespace": "eda", "fabric": "pod-1"})
+        self.assertEqual(ok, [])
 
 
 class TriggerStoreTests(unittest.TestCase):

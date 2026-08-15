@@ -132,7 +132,17 @@ def resolve_workflow_definition_name(name: str, rows: list[dict[str, Any]]) -> s
     index = index_workflow_definitions(rows)
     if key in index:
         return _meta_name(index[key])
+    norm_key = re.sub(r"[^a-z0-9]+", "", key)
+    if norm_key and norm_key in index:
+        return _meta_name(index[norm_key])
+    # Prefer longer index keys when user input extends the key (never match slug
+    # "ping" inside "islping" via k in key).
+    best: tuple[int, str] | None = None
     for k, row in index.items():
-        if key in k or k in key:
-            return _meta_name(row)
-    return None
+        if len(k) < 3:
+            continue
+        if key.startswith(k):
+            cand = (len(k), _meta_name(row))
+            if not best or cand[0] > best[0]:
+                best = cand
+    return best[1] if best else None

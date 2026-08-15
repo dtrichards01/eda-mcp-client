@@ -2,7 +2,9 @@
 
 Python MCP client for [Nokia Event-Driven Automation](https://docs.eda.dev/)'s built-in MCP server.
 
-The EDA API server exposes MCP over **Streamable HTTP** at `https://<eda-host>/core/mcp`. This client connects with a bearer token, discovers tools/resources/prompts, and invokes them.
+The EDA API server exposes MCP over **Streamable HTTP**
+
+**Quick start:** [docs/INSTALL.md](docs/INSTALL.md) (web UI + `.env`) · [docs/LLM_CONFIGURATION.md](docs/LLM_CONFIGURATION.md) (chat LLM backend) at `https://<eda-host>/core/mcp`. This client connects with a bearer token, discovers tools/resources/prompts, and invokes them.
 
 ## Prerequisites
 
@@ -245,6 +247,8 @@ ollama pull qwen3:8b   # first-time download (~5.2 GB)
 ```
 ## Documentation
 
+- [Installation](docs/INSTALL.md) — web UI setup, `.env`, OAuth login
+- [LLM configuration](docs/LLM_CONFIGURATION.md) — Ollama, OpenAI-compatible APIs, prefetch vs LLM
 - [Architecture](docs/ARCHITECTURE.md) — system design, MCP tools, chat flows, API endpoints, configuration
 - [Technical note](docs/TECH_NOTE.md) — how the client works today: tools, LLM, chat routing, tuning
 - [Testing](docs/TESTING.md) — test suite guide, patterns, and how to run tests

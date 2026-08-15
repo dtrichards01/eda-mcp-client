@@ -151,10 +151,11 @@ MATRIX: list[dict[str, Any]] = [
         "id": "fabric-active-routes",
         "function": "Per-node fabric route count",
         "normal": ".namespace.node.normal.fabrics_eda_nokia_com.v1.fabric.statistics",
-        "srl": ".namespace.node.srl.network-instance.route-table.ipv4-unicast.route",
-        "sros": ".namespace.node.sros.state.router.route-table.unicast.ipv4.route",
+        "srl": "",
+        "sros": "",
         "coverage": "both",
         "prefer": PLATFORM_NORMAL,
+        "counter_only": True,
         "note": (
             "Normalized fabric.statistics gives active-routes per node/fabric/router for "
             "both platforms — but it is a COUNT only. For per-prefix rows you must drop to "
@@ -244,12 +245,13 @@ MATRIX: list[dict[str, Any]] = [
     },
     {
         "id": "vrf-route-table",
-        "function": "VRF / service route table",
+        "function": "VRF / service route count (normalized)",
         "normal": ".namespace.node.normal.services_eda_nokia_com.v2.router.statistics",
-        "srl": ".namespace.node.srl.network-instance.route-table.ipv4-unicast.route",
-        "sros": ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route",
+        "srl": "",
+        "sros": "",
         "coverage": "srl_only",
         "prefer": "",
+        "counter_only": True,
         "note": (
             "Normalized router.statistics (ipv4ActiveRoutes/ipv6ActiveRoutes per vnet) is "
             "SRL-only here even though SROS VPRNs exist and carry routes — so it is a count, "
@@ -274,10 +276,39 @@ MATRIX: list[dict[str, Any]] = [
         "evidence": {"sros": "160 rows / 4 SROS / 27 fields", "srl": "0 rows (verify path)"},
     },
     {
+        "id": "evpn-ip-prefix",
+        "function": "EVPN IP-prefix routes (type 5)",
+        "normal": "",
+        "srl": ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.ip-prefix-route",
+        "sros": ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route",
+        "coverage": "none",
+        "prefer": "",
+        "cli_only_sros": True,
+        "sros_proxy": ".namespace.node.sros.state.router.bgp.statistics.routes-per-family.evpn",
+        "sros_cli": "show router bgp routes evpn ip-prefix",
+        "match_prefixes": [
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.ip-prefix-route",
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-in-post.ip-prefix-route",
+            ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.rib-in-out.rib-out-post.ip-prefix-route",
+            ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route",
+        ],
+        "note": (
+            "No normalized EVPN RIB exists. SRL per-route type-5 is "
+            "bgp-rib.afi-safi.evpn.*.ip-prefix-route (local-rib / rib-in-post / rib-out-post). "
+            "SROS has no per-route EVPN EQL ??? closest proxy is the installed VPRN IPv4 "
+            "route-table (evpn-ifl/bgp-vpn), or EVPN routes-per-family / family-prefix counters, "
+            "or CLI show router bgp routes evpn ip-prefix."
+        ),
+        "evidence": {
+            "srl": "T5 local-rib 212 rows / 6 SRL / 25 fields",
+            "sros": "VPRN RT 31 rows / 4 SROS / 9 fields; bgp.rib.evpn: 0 rows",
+        },
+    },
+    {
         "id": "evpn-routes",
         "function": "EVPN routes (types 1–5, per route)",
         "normal": "",
-        "srl": ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.ip-prefix-route",
+        "srl": ".namespace.node.srl.network-instance.bgp-rib.afi-safi.evpn.local-rib.mac-ip-route",
         "sros": "",
         "coverage": "none",
         "prefer": PLATFORM_SRL,
@@ -362,7 +393,7 @@ MATRIX: list[dict[str, Any]] = [
         "function": "DCI interconnect statistics",
         "normal": ".namespace.node.normal.services_eda_nokia_com.v2.routerinterconnect.statistics",
         "srl": "",
-        "sros": ".namespace.node.sros.state.service.vprn.route-table.unicast.ipv4.route",
+        "sros": "",
         "coverage": "sros_only",
         "prefer": PLATFORM_NORMAL,
         "note": (
@@ -449,22 +480,22 @@ def matrix_entry_for(eql: str) -> dict[str, Any] | None:
         return None
     best: dict[str, Any] | None = None
     best_len = 0
-    for entry in MATRIX:
+    for entry in reversed(MATRIX):
         candidates = [
             entry.get(key) or ""
-            for key in (PLATFORM_NORMAL, PLATFORM_SRL, PLATFORM_SROS, "sros_proxy")
+            for key in (PLATFORM_NORMAL, PLATFORM_SRL, PLATFORM_SROS)
         ]
         # `match_prefixes` catches families of sibling tables (e.g. every EVPN
         # route type under .bgp-rib.afi-safi.evpn.).
         for prefix in entry.get("match_prefixes") or []:
-            if head.startswith(prefix) and len(prefix) > best_len:
+            if head.startswith(prefix) and len(prefix) >= best_len:
                 best, best_len = entry, len(prefix)
         for path in candidates:
             if not path:
                 continue
             if head.startswith(path) or path.startswith(head):
                 overlap = len(path) if head.startswith(path) else len(head)
-                if overlap > best_len:
+                if overlap >= best_len:
                     best, best_len = entry, overlap
     return best
 
@@ -585,6 +616,10 @@ def equivalents_for(eql: str, alias_platform: str | None = None) -> list[dict[st
     if current in (PLATFORM_SRL, PLATFORM_SROS) and other_path:
         empty_here = other in (entry.get("empty_platforms") or [])
         label = f"Use the {PLATFORM_LABELS[other]} equivalent"
+        if entry.get("id") == "evpn-ip-prefix":
+            label = f"Use the {PLATFORM_LABELS[other]} EVPN IP-prefix path"
+        elif entry.get("id") == "route-table-ipv4":
+            label = f"Use the {PLATFORM_LABELS[other]} IPv4 route-table"
         if empty_here:
             label += " (path exists but returned no rows in this lab)"
         out.append(

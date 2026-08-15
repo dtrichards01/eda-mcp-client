@@ -16,10 +16,10 @@ spec:
     - name: fabric
       title: Fabric
       description: Fabric name
-      required: true
+      required: false
     - name: address_family
       title: Address family
-      description: 1=IPv4, 2=IPv6, 3=Dual stack (default 3)
+      description: IPv4, IPv6, or DualStack (default DualStack)
       required: false
     - name: count
       title: Count
@@ -35,7 +35,7 @@ spec:
       required: false
     - name: name
       title: Instance name
-      description: Optional ??? auto-generated if omitted
+      description: Optional — auto-generated if omitted
       required: false
   content:
     - type: text
@@ -44,7 +44,7 @@ spec:
           You are a network automation assistant. Run the **ISL Ping** diagnostic
           workflow on Nokia EDA using the `start_workflow` tool (dry-run first).
 
-          Workflow key: `islping` ??? resolve the cluster WorkflowDefinition
+          Workflow key: `islping` → resolve the cluster WorkflowDefinition
           name via list_eda_resources(resource_type=workflowdefinition).
 
           Map user inputs to the workflow input CR:

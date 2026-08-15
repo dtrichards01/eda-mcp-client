@@ -44,6 +44,7 @@ def plan_cr_detail_from_context(query: str, prior_messages: list[dict] | None):
         cr_context_in_conversation,
         extract_instance_name,
         is_cr_detail_query,
+        is_show_instance_followup,
         name_in_prior_context,
     )
     from eda_mcp_client.web.services_overview import is_services_overview_query
@@ -80,7 +81,14 @@ def plan_cr_detail_from_context(query: str, prior_messages: list[dict] | None):
         return None
     if name.lower() in {a.lower() for a in cr.aliases + (cr.key, cr.kind)}:
         return None
-    if not name_in_prior_context(name, prior_messages) and not is_cr_detail_query(q):
+    skip_prior = cr.key == "toponode" and (
+        is_show_instance_followup(q) or is_cr_detail_query(q)
+    )
+    if (
+        not name_in_prior_context(name, prior_messages)
+        and not is_cr_detail_query(q)
+        and not skip_prior
+    ):
         return None
 
     name = canonical_name_from_prior(name, prior_messages)

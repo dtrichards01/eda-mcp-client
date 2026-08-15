@@ -95,6 +95,36 @@ def node_from_followup(query: str) -> str | None:
     return m.group(1)
 
 
+
+_SHOW_INSTANCE_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:show(?:\s+me)?\s+)?([a-zA-Z][a-zA-Z0-9_.-]+)\s*\.?\s*$",
+    re.I,
+)
+
+
+def is_show_instance_followup(query: str) -> bool:
+    """Bare instance scoping after a list: show leaf-1 (not for/on node syntax)."""
+    q = (query or "").strip()
+    if not q or is_node_only_followup(q):
+        return False
+    m = _SHOW_INSTANCE_FOLLOWUP_RE.match(q)
+    if not m:
+        return False
+    cand = m.group(1)
+    if cand.lower() in _SKIP:
+        return False
+    return bool(_INSTANCE.match(cand))
+
+
+def show_instance_from_followup(query: str) -> str | None:
+    q = (query or "").strip()
+    m = _SHOW_INSTANCE_FOLLOWUP_RE.match(q)
+    if not m:
+        return None
+    return m.group(1)
+
+
+
 def list_cr_from_conversation(messages: list[dict] | None):
     """Most recent CR list type from assistant markdown title (**Interface(s)** …)."""
     for msg in reversed(messages or []):

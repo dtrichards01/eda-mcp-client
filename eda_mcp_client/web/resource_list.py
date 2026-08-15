@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from eda_mcp_client.web.cr_catalog import resolve_cr
-from eda_mcp_client.web.resource_status import health_badge, oper_state, status_chips, sync_state
+from eda_mcp_client.web.resource_status import health_badge, oper_state, status_chips, sync_state, sync_tone
 
 
 def _ns_name(row: dict[str, Any]) -> tuple[str, str]:
@@ -136,6 +136,126 @@ def _kind_label(rows: list[dict[str, Any]], kind: str | None) -> str:
     return "Resource"
 
 
+
+def _node_role(row: dict[str, Any]) -> str:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+    for key in ("eda.nokia.com/role", "role"):
+        val = labels.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "—"
+
+
+def _node_platform(row: dict[str, Any]) -> str:
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    for container in (spec, status):
+        val = container.get("operatingSystem")
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "—"
+
+
+def _node_address(row: dict[str, Any]) -> str:
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    addr = spec.get("productionAddress")
+    if isinstance(addr, dict):
+        for key in ("ipv4", "ipv6", "address"):
+            val = addr.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    return "—"
+
+
+def _node_oper_state(row: dict[str, Any]) -> str:
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    for key in ("oper-state", "operState", "oper_state", "operationalState"):
+        val = status.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    for key in ("status.oper-state", "status.operState", "status.oper_state", "status.operationalState"):
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "—"
+
+
+def _node_state(row: dict[str, Any]) -> str:
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    for key in ("node-state", "nodeState", "node_state"):
+        val = status.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    for key in ("status.node-state", "status.nodeState", "status.node_state"):
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "—"
+
+
+def _oper_summary_from_state(oper: str | None, sync: str | None = None) -> dict[str, int]:
+    text = str(oper or "").lower()
+    sync_text = str(sync or "").lower()
+    ok = bad = warn = neutral = 0
+    if any(t in text for t in ("up", "ready", "healthy", "complete", "success", "established", "active", "running")):
+        ok = 1
+    elif any(t in text for t in ("down", "fail", "error", "critical", "unhealthy", "idle", "notready")):
+        bad = 1
+    elif any(t in text for t in ("degraded", "warning", "pending", "partial", "unknown")):
+        warn = 1
+    else:
+        neutral = 1
+    if ok == 0 and bad == 0 and warn == 0 and neutral == 1 and sync_text:
+        if any(t in sync_text for t in ("sync", "complete", "ready")) and "not" not in sync_text:
+            ok, neutral = 1, 0
+        elif any(t in sync_text for t in ("fail", "error", "not")):
+            bad, neutral = 1, 0
+    return {"ok": ok, "bad": bad, "warn": warn, "neutral": neutral}
+
+
+def _node_compare_summary(card: dict[str, Any]) -> dict[str, Any]:
+    fields = {
+        "namespace": card.get("namespace") or "—",
+        "sync_state": card.get("sync_state") or "—",
+        "oper_state": card.get("oper_state") or "—",
+        "platform": card.get("platform") or "—",
+        "role": card.get("role") or "—",
+        "node_state": card.get("node_state") or "—",
+        "address": card.get("address") or "—",
+    }
+    return {
+        "fields": fields,
+        "oper": _oper_summary_from_state(card.get("oper_state"), card.get("sync_state")),
+    }
+
+
+def _is_toponode_kind(kind_label: str | None) -> bool:
+    return str(kind_label or "").lower().replace(" ", "") == "toponode"
+
+
+
+def _toponode_display_state(row: dict[str, Any]) -> str:
+    """Single node-state label: prefer sync-state, else node-state."""
+    sync = sync_state(row)
+    if sync and str(sync).strip() and str(sync).strip() != "—":
+        return str(sync).strip()
+    node_st = _node_state(row)
+    if node_st and node_st != "—":
+        return node_st
+    return "unknown"
+
+
+def _is_redundant_toponode_chip(chip: dict[str, Any]) -> bool:
+    label = str(chip.get("label", "")).lower()
+    if label.startswith("sync"):
+        return True
+    if "node state" in label or label in {"node-state", "nodestate"}:
+        return True
+    if label.startswith("oper"):
+        return True
+    return False
+
 def _is_toponode_row(row: dict[str, Any], kind_label: str, cr_key: str | None) -> bool:
     kind = str(row.get("kind") or kind_label or "").lower().replace(" ", "")
     return cr_key == "toponode" or kind == "toponode"
@@ -149,19 +269,19 @@ def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
     health = health_badge(row)
     chips = status_chips(row, limit=6)
     sync = sync_state(row)
-    if is_node and sync:
-        chips = [c for c in chips if not str(c.get("label", "")).lower().startswith("sync")]
-        tone = "ok" if any(t in sync.lower() for t in ("sync", "complete", "ready")) and "not" not in sync.lower() else (
-            "bad" if any(t in sync.lower() for t in ("fail", "error", "not")) else "warn"
-        )
-        chips.insert(0, {"label": "Sync", "value": sync, "tone": tone})
+    sync_accent = "neutral"
+    if is_node:
+        chips = [c for c in chips if not _is_redundant_toponode_chip(c)]
+        sync_val = _toponode_display_state(row)
+        sync_accent = sync_tone(sync_val)
         health = {
-            "level": "healthy" if tone == "ok" else ("unhealthy" if tone == "bad" else "degraded"),
-            "label": sync,
+            "level": "healthy" if sync_accent == "ok" else ("unhealthy" if sync_accent == "bad" else "degraded"),
+            "label": sync_val,
         }
-    oper = oper_state(row)
-    if oper and not any(c.get("label", "").lower().startswith("oper") for c in chips):
-        chips.insert(0, {"label": "oper-state", "value": oper, "tone": "ok" if "up" in oper.lower() else "neutral"})
+    oper = _node_oper_state(row) if is_node else oper_state(row)
+    if oper and oper != "—" and not any(c.get("label", "").lower().startswith("oper") for c in chips):
+        oper_tone = "ok" if "up" in oper.lower() else ("bad" if any(t in oper.lower() for t in ("down", "fail", "error")) else "neutral")
+        chips.insert(1 if is_node else 0, {"label": "oper-state", "value": oper, "tone": oper_tone})
     spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
     for key in ("node", "peerAddress", "router", "type", "description"):
         val = spec.get(key)
@@ -171,7 +291,7 @@ def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
         cr_key = None
         if resolved:
             cr_key = resolved.key
-    return {
+    card = {
         "name": name,
         "namespace": ns,
         "kind": kind_label,
@@ -179,6 +299,27 @@ def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
         "health": health,
         "chips": chips,
     }
+    if is_node:
+        display_state = _toponode_display_state(row)
+        card["sync_accent"] = sync_accent
+        card["node_state_box"] = {
+            "label": "Node state",
+            "value": display_state,
+            "tone": sync_accent,
+        }
+        sync_val = sync_state(row) or display_state or "—"
+        oper_val = _node_oper_state(row)
+        card.update({
+            "compare_key": f"TopoNode:{ns}/{name}",
+            "sync_state": sync_val,
+            "oper_state": oper_val,
+            "platform": _node_platform(row),
+            "role": _node_role(row),
+            "node_state": _node_state(row),
+            "address": _node_address(row),
+        })
+        card["compare_summary"] = _node_compare_summary(card)
+    return card
 
 
 def format_cr_list_display(
@@ -223,7 +364,13 @@ def format_cr_list_display(
             "or ask `<name> detail` after listing._"
         )
     names_for_context = ", ".join(all_names[:500])
-    return {
+    compare_mode = None
+    if all_cards and all(
+        c.get("resource_type") == "toponode" or _is_toponode_kind(c.get("kind"))
+        for c in all_cards
+    ):
+        compare_mode = "toponode"
+    payload = {
         "type": "cr_list_cards",
         "title": kind_label,
         "kind": kind_label,
@@ -239,3 +386,6 @@ def format_cr_list_display(
             f"Names: {names_line}\n\nNames (all): {names_for_context}{hint}"
         ),
     }
+    if compare_mode:
+        payload["compare_mode"] = compare_mode
+    return payload

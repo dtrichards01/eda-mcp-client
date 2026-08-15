@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acme.Com</title>
-  <link rel="stylesheet" href="/static/style.css?v=42" />
+  <link rel="stylesheet" href="/static/style.css?v=46" />
 </head>
 <body>
   <header class="topbar">
@@ -441,11 +441,14 @@
         <div class="detail-pane">
           <h2 id="prompt-title">Select a prompt</h2>
           <p id="prompt-desc" class="muted"></p>
-          <div id="prompt-wizard-fields" class="prompt-wizard-fields"></div>
-          <details class="prompt-advanced">
-            <summary>Advanced (JSON)</summary>
-            <textarea id="prompt-args" rows="6" spellcheck="false">{}</textarea>
-          </details>
+          <p class="template-required-hint muted">Fields marked with <span class="required-asterisk">*</span> are required.</p>
+          <div class="prompt-detail-body scroll-region">
+            <div id="prompt-wizard-fields" class="prompt-wizard-fields"></div>
+            <details class="prompt-advanced">
+              <summary>Advanced (JSON)</summary>
+              <textarea id="prompt-args" rows="6" spellcheck="false">{}</textarea>
+            </details>
+          </div>
           <div class="prompt-actions">
             <button id="preview-prompt" class="btn secondary hidden">Preview template</button>
             <button id="run-prompt" class="btn primary" disabled>Run prompt (dry-run)</button>
@@ -467,7 +470,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=111"></script>
+  <script src="/static/app.js?v=119"></script>
 
   <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">
