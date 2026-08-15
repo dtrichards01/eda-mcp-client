@@ -3430,8 +3430,11 @@ async function loadChatStatus() {
     }
     const backend = s.backend || "ollama";
     if (s.ollama_reachable === false) {
-      el.textContent = `Ollama not running — install from ollama.com, then: ollama pull ${s.model}`;
-      if (send) send.disabled = true;
+      const prefetch = s.agent_mode !== "full";
+      el.textContent = prefetch
+        ? `Ollama offline — prefetch (show/list/run workflows) still works · ${s.model}`
+        : `Ollama not running — install from ollama.com, then: ollama pull ${s.model}`;
+      if (send) send.disabled = !prefetch;
       return;
     }
     const mode = s.agent_mode === "full" ? "full agent" : "prefetch";

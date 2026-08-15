@@ -882,7 +882,11 @@ def plan_list_with_context(query: str, prior_messages: list[dict] | None) -> Pre
         show_instance_from_followup,
     )
 
+    from eda_mcp_client.web.workflow_executor import is_workflow_undo_query
+
     q = (query or "").strip()
+    if is_workflow_undo_query(q):
+        return None
     cr = list_cr_from_conversation(prior_messages)
     if not cr:
         return None
@@ -900,12 +904,19 @@ def plan_list_with_context(query: str, prior_messages: list[dict] | None) -> Pre
         }])
 
     if is_show_instance_followup(q):
-        node = show_instance_from_followup(q)
-        if node:
+        instance = show_instance_from_followup(q)
+        if instance:
+            from eda_mcp_client.web.resource_context import name_in_prior_context
+
+            alias_set = {a.lower() for a in cr.aliases + (cr.key, cr.kind, cr.label.lower())}
+            if instance.lower() in alias_set or name_in_prior_context(instance, prior_messages):
+                return None
+            if cr.key == "toponode":
+                return None
             return PrefetchPlan(tool_calls=[{
                 "id": f"auto-{cr.key}-node",
                 "name": "list_eda_resources",
-                "arguments": {"resource_type": cr.key, "node": node},
+                "arguments": {"resource_type": cr.key, "node": instance},
             }])
 
     if not is_node_only_followup(q):
@@ -1271,11 +1282,15 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
     from eda_mcp_client.web.workflow_executor import (
         find_pending_workflow_from_messages,
         is_workflow_confirm_query,
+        is_workflow_undo_query,
         parse_transaction_undo_command,
     )
 
     query = normalize_run_query(query)
-    if parse_transaction_undo_command((query or "").strip()):
+    q_stripped = (query or "").strip()
+    if parse_transaction_undo_command(q_stripped):
+        return []
+    if is_workflow_undo_query(q_stripped):
         return []
     # A bare "confirm" answering a pending workflow is an answer, not a lookup.
     if is_workflow_confirm_query(query) and find_pending_workflow_from_messages(
@@ -1298,8 +1313,8 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
         lambda: plan_allocation_followup_from_context(query, prior_messages),
         lambda: plan_oper_state_followup_from_context(query, prior_messages),
         lambda: plan_combine_from_context(query, prior_messages),
-        lambda: plan_list_with_context(query, prior_messages),
         lambda: plan_cr_detail_from_context(query, prior_messages),
+        lambda: plan_list_with_context(query, prior_messages),
         lambda: plan_detail_with_context(query, prior_messages),
     ):
         plan = planner()

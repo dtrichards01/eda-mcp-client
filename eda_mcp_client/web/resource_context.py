@@ -12,7 +12,7 @@ _NAMES_ALL_LINE = re.compile(r"Names \(all\):\s*(.+)", re.I)
 _BOLD_TITLE = re.compile(r"\*\*([^*]+)\*\*")
 _LIST_ROW = re.compile(r"^\s*[-|]\s*\*?\*?([a-zA-Z][a-zA-Z0-9_.-]+)", re.M)
 _INSTANCE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.-]{1,62}$")
-_SKIP = frozenset({"detail", "details", "for", "show", "the", "a", "an", "me", "all", "every", "of", "get"})
+_SKIP = frozenset({"detail", "details", "for", "show", "the", "a", "an", "me", "all", "every", "of", "get", "revert", "undo", "restore", "rollback", "confirm"})
 
 
 def names_from_assistant_content(content: str) -> list[str]:
