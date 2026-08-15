@@ -2634,6 +2634,7 @@ const FALLBACK_MCP_PROMPTS = [
 ];
 let cachedMcpPrompts = [];
 let promptSuggestIndex = -1;
+const promptFormSchemaCache = new Map();
 
 function mergePromptCatalog(live) {
   const byName = new Map(FALLBACK_MCP_PROMPTS.map((p) => [p.name, { ...p, arguments: [...(p.arguments || [])] }]));
@@ -2671,6 +2672,188 @@ function promptCatalogEntryToAutocomplete(entry) {
     _source: entry.source || "mcp-prompt",
   };
 }
+
+
+async function loadPromptFormSchema(promptName) {
+  const key = (promptName || "").toLowerCase();
+  if (!key) return [];
+  if (promptFormSchemaCache.has(key)) return promptFormSchemaCache.get(key);
+  try {
+    const data = await api(`/api/prompts/form-schema?name=${encodeURIComponent(key)}`);
+    const schema = data.form_schema || data.arguments || [];
+    promptFormSchemaCache.set(key, schema);
+    return schema;
+  } catch (_) {
+    promptFormSchemaCache.set(key, []);
+    return [];
+  }
+}
+
+function schemaToPromptArguments(schema) {
+  return (schema || []).map((f) => ({
+    name: f.name,
+    required: !!f.required,
+    description: f.description || f.title || "",
+    widget: f.widget,
+    default: f.default,
+  })).filter((a) => a.name && a.name !== "name" && a.name !== "labels" && a.name !== "annotations");
+}
+
+async function ensurePromptArguments(prompt) {
+  if (!prompt) return [];
+  if (prompt.arguments && prompt.arguments.length) return prompt.arguments;
+  const schema = await loadPromptFormSchema(prompt.name);
+  const args = schemaToPromptArguments(schema);
+  if (args.length) prompt.arguments = args;
+  return args;
+}
+
+function filterRunnablePromptSuggestions(query) {
+  const q = (query || "").toLowerCase();
+  const byName = new Map();
+  const add = (p) => {
+    const name = (p?.name || "").toLowerCase();
+    if (!name) return;
+    const desc = (p.description || "").toLowerCase();
+    if (q && !name.includes(q) && !name.replace(/-/g, " ").includes(q) && !desc.includes(q)) return;
+    if (!byName.has(name)) byName.set(name, p);
+  };
+  for (const p of cachedMcpPrompts) add(p);
+  for (const p of diagnosticAutocompleteEntries()) add(p);
+  return [...byName.values()];
+}
+
+function matchBareDiagnosticCommand(body) {
+  const text = (body || "").trimStart();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  const entries = diagnosticAutocompleteEntries();
+  let best = null;
+  for (const entry of entries) {
+    const n = (entry.name || "").toLowerCase();
+    if (!n) continue;
+    if (lower === n || lower.startsWith(n + " ") || lower.startsWith(n + "\t")) {
+      if (!best || n.length > best.key.length) best = { key: n, entry, keyLen: n.length };
+    }
+  }
+  for (const [alias, key] of DIAGNOSTIC_CHAT_ALIASES) {
+    const norm = alias.toLowerCase();
+    if (lower === norm || lower.startsWith(norm + " ") || lower.startsWith(norm + "\t")) {
+      const entry = entries.find((e) => (e.name || "").toLowerCase() === key)
+        || { name: key, arguments: [], _runMode: "start_workflow" };
+      if (!best || norm.length > best.key.length) best = { key, entry, keyLen: norm.length };
+    }
+  }
+  if (!best) return null;
+  const remainder = text.slice(best.keyLen).trimStart();
+  return { promptName: best.key, prompt: best.entry, remainder, keyLen: best.keyLen };
+}
+
+function getBareDiagnosticArgsState(text, cursor) {
+  const before = text.slice(0, cursor);
+  if (/(?:^|\s)run(?:\s+prompt)?\s/i.test(before)) return null;
+  let q = before.trimStart();
+  const leading = before.length - q.length;
+  q = q.replace(/^(?:please\s+)?(?:run|execute|start|trigger|do|perform)\s+(?:the\s+)?(?:diagnostic\s+)?(?:workflow\s+)?/i, "").trimStart();
+  const bodyStart = leading + (before.slice(leading).length - q.length);
+  const matched = matchBareDiagnosticCommand(q);
+  if (!matched) return null;
+  const argsBeforeCursor = matched.remainder;
+  const used = getUsedPromptArgs(argsBeforeCursor);
+  const tail = argsBeforeCursor.match(/(?:^|[,\s])([^\s,]*)$/)?.[1] || "";
+  let argPartial = tail.replace(/=+$/, "").toLowerCase();
+  if (tail.includes("=") || used.has(argPartial)) argPartial = "";
+  const replaceStart = bodyStart + matched.keyLen + (q.length - matched.remainder.length - matched.keyLen);
+  const tailStart = cursor - tail.length;
+  return {
+    phase: "args",
+    promptName: matched.promptName,
+    prompt: matched.prompt,
+    used,
+    argPartial,
+    replaceStart: Math.max(bodyStart + matched.keyLen, tailStart),
+    replaceEnd: cursor,
+  };
+}
+
+async function refreshChatWorkflowArgsPanel() {
+  const panel = $("#chat-workflow-args");
+  const chips = $("#chat-workflow-args-chips");
+  const title = $("#chat-workflow-args-title");
+  const input = $("#chat-input");
+  if (!panel || !chips || !input) return;
+  const cursor = input.selectionStart ?? input.value.length;
+  let promptName = null;
+  const runSt = getRunCommandState(input.value, cursor);
+  if (runSt?.phase === "args" && runSt.promptName) {
+    promptName = runSt.promptName;
+  } else {
+    const bare = getBareDiagnosticArgsState(input.value, cursor);
+    if (bare?.promptName) promptName = bare.promptName;
+  }
+  if (!promptName) {
+    panel.classList.add("hidden");
+    chips.innerHTML = "";
+    return;
+  }
+  const prompt = getPromptByName(promptName) || { name: promptName, arguments: [] };
+  const args = await ensurePromptArguments(prompt);
+  if (!args.length) {
+    panel.classList.add("hidden");
+    chips.innerHTML = "";
+    return;
+  }
+  const used = getUsedPromptArgs(
+    runSt?.phase === "args"
+      ? getArgsTextBeforeCursor(input.value, cursor, promptName)
+      : (getBareDiagnosticArgsState(input.value, cursor)?.remainder || ""),
+  );
+  title.textContent = `Arguments for ${promptName}`;
+  chips.innerHTML = "";
+  for (const a of args) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-arg-chip" + (used.has((a.name || "").toLowerCase()) ? " used" : "");
+    const req = a.required ? '<span class="required-asterisk">*</span> ' : "";
+    btn.innerHTML = `${req}<span class="chip-name">${escapeHtml(a.name)}</span>`;
+    btn.title = a.description || a.name;
+    btn.onclick = () => insertChatWorkflowArg(promptName, a);
+    chips.appendChild(btn);
+  }
+  panel.classList.remove("hidden");
+}
+
+function insertChatWorkflowArg(promptName, field) {
+  const input = $("#chat-input");
+  if (!input || !field?.name) return;
+  const cursor = input.selectionStart ?? input.value.length;
+  const value = input.value;
+  const before = value.slice(0, cursor);
+  const after = value.slice(cursor);
+  const runSt = getRunCommandState(value, cursor);
+  const bare = getBareDiagnosticArgsState(value, cursor);
+  let prefix = before;
+  if (!runSt && bare) {
+    const matched = matchBareDiagnosticCommand(
+      before.trimStart().replace(/^(?:please\s+)?(?:run|execute|start|trigger|do|perform)\s+(?:the\s+)?(?:diagnostic\s+)?(?:workflow\s+)?/i, "").trimStart(),
+    );
+    if (!matched) return;
+    if (!matched.remainder && !before.endsWith(" ")) prefix = before + (before.endsWith(" ") ? "" : " ");
+  } else if (runSt?.phase === "args" && !getArgsTextBeforeCursor(value, cursor, promptName) && !before.endsWith(" ")) {
+    prefix = before + " ";
+  }
+  let defaultVal = field.default != null ? String(field.default) : "";
+  if (field.widget === "namespace" && !defaultVal) defaultVal = "eda";
+  const insert = `${field.name}=${defaultVal || ""}`;
+  const needsSep = prefix.length && !prefix.endsWith(" ") && !prefix.endsWith(",");
+  input.value = prefix + (needsSep ? " " : "") + insert + after;
+  const pos = prefix.length + (needsSep ? 1 : 0) + insert.length;
+  input.setSelectionRange(pos, pos);
+  input.focus();
+  updatePromptSuggest().catch(() => {});
+  refreshChatWorkflowArgsPanel().catch(() => {});
+}
+
 
 async function ensureMcpPrompts() {
   if (cachedMcpPrompts.length) return cachedMcpPrompts;
@@ -2718,6 +2901,7 @@ function getPromptByName(name) {
   const n = (name || "").toLowerCase();
   return cachedMcpPrompts.find((p) => p.name === name)
     || cachedMcpPrompts.find((p) => (p.name || "").toLowerCase() === n)
+    || diagnosticAutocompleteEntries().find((p) => (p.name || "").toLowerCase() === n)
     || FALLBACK_MCP_PROMPTS.find((p) => p.name === name);
 }
 
@@ -2769,7 +2953,7 @@ function getRunCommandState(text, cursor) {
   const promptName = promptToken[1];
   const prompt = getPromptByName(promptName);
   const afterPrompt = body.slice(promptToken[0].length);
-  const promptComplete = prompt && (afterPrompt === "" || afterPrompt.startsWith(" ") || afterPrompt.startsWith("\t"));
+  const promptComplete = !!prompt && (afterPrompt === "" || afterPrompt.startsWith(" ") || afterPrompt.startsWith("\t"));
 
   if (!promptComplete) {
     return {
@@ -2838,13 +3022,7 @@ function isListWorkflowsQuery(text, cursor) {
 }
 
 function filterPromptSuggestions(query) {
-  const q = (query || "").toLowerCase();
-  return cachedMcpPrompts.filter((p) => {
-    const name = (p.name || "").toLowerCase();
-    const desc = (p.description || "").toLowerCase();
-    if (!q) return true;
-    return name.includes(q) || name.replace(/-/g, " ").includes(q) || desc.includes(q);
-  });
+  return filterRunnablePromptSuggestions(query);
 }
 
 function promptArgHint(prompt) {
@@ -2956,7 +3134,10 @@ function applyPromptSuggestion(promptName) {
   const pos = replaceStart + insert.length;
   input.setSelectionRange(pos, pos);
   input.focus();
-  setTimeout(() => updatePromptSuggest().catch(() => {}), 0);
+  setTimeout(() => {
+    updatePromptSuggest().catch(() => {});
+    refreshChatWorkflowArgsPanel().catch(() => {});
+  }, 0);
 }
 
 function applyArgSuggestion(argName, insertSuffix = "=") {
@@ -3106,6 +3287,29 @@ async function updatePromptSuggest() {
   await ensureMcpPrompts();
   const diagStEarly = getDiagnosticPhraseState(input.value, cursor);
   if (diagStEarly) {
+    const bareExact = matchBareDiagnosticCommand(diagStEarly.query);
+    if (bareExact && (bareExact.remainder || diagStEarly.query.trim() === bareExact.promptName)) {
+      const bareArgs = getBareDiagnosticArgsState(input.value, cursor);
+      if (bareArgs?.phase === "args") {
+        await ensurePromptArguments(bareArgs.prompt);
+        let candidates = getRemainingArgCandidates(bareArgs);
+        if (bareArgs.argPartial) {
+          candidates = candidates.filter((a) => (a.name || "").toLowerCase().startsWith(bareArgs.argPartial));
+        }
+        if (candidates.length) {
+          promptSuggestIndex = 0;
+          renderArgSuggest({
+            mode: "arg",
+            promptName: bareArgs.promptName,
+            candidates,
+            replaceStart: bareArgs.replaceStart,
+            replaceEnd: bareArgs.replaceEnd,
+          }, `Arguments for ${bareArgs.promptName} (remaining)`);
+          refreshChatWorkflowArgsPanel().catch(() => {});
+          return;
+        }
+      }
+    }
     const entries = diagnosticAutocompleteEntries().filter((p) => {
       const n = (p.name || "").toLowerCase();
       const q = diagStEarly.query || "";
@@ -3113,6 +3317,7 @@ async function updatePromptSuggest() {
     });
     promptSuggestIndex = entries.length ? 0 : -1;
     renderPromptSuggest(entries, "Diagnostic workflow — prefetch on send");
+    refreshChatWorkflowArgsPanel().catch(() => {});
     return;
   }
   if (!cachedMcpPrompts.length) {
@@ -3146,7 +3351,28 @@ async function updatePromptSuggest() {
     renderPromptSuggest(matches);
     return;
   }
+  const bareArgs = getBareDiagnosticArgsState(input.value, cursor);
+  if (bareArgs?.phase === "args") {
+    await ensurePromptArguments(bareArgs.prompt);
+    let candidates = getRemainingArgCandidates(bareArgs);
+    if (bareArgs.argPartial) {
+      candidates = candidates.filter((a) => (a.name || "").toLowerCase().startsWith(bareArgs.argPartial));
+    }
+    if (candidates.length) {
+      promptSuggestIndex = 0;
+      renderArgSuggest({
+        mode: "arg",
+        promptName: bareArgs.promptName,
+        candidates,
+        replaceStart: bareArgs.replaceStart,
+        replaceEnd: bareArgs.replaceEnd,
+      }, `Arguments for ${bareArgs.promptName} (remaining)`);
+      refreshChatWorkflowArgsPanel().catch(() => {});
+      return;
+    }
+  }
   if (st.phase === "args" && st.prompt) {
+    await ensurePromptArguments(st.prompt);
     let candidates = getRemainingArgCandidates(st);
     if (st.argPartial) {
       candidates = candidates.filter((a) => (a.name || "").toLowerCase().startsWith(st.argPartial));
@@ -3160,9 +3386,11 @@ async function updatePromptSuggest() {
         replaceStart: st.replaceStart,
         replaceEnd: st.replaceEnd,
       }, `Arguments for ${st.promptName} (remaining)`);
+      refreshChatWorkflowArgsPanel().catch(() => {});
       return;
     }
   }
+  refreshChatWorkflowArgsPanel().catch(() => {});
   hidePromptSuggest();
 }
 
@@ -3170,14 +3398,20 @@ function initChatPromptAutocomplete() {
   const input = $("#chat-input");
   if (!input || input.dataset.promptAc) return;
   input.dataset.promptAc = "1";
-  const refresh = () => updatePromptSuggest().catch(() => {});
+  const refresh = () => {
+    updatePromptSuggest().catch(() => {});
+    refreshChatWorkflowArgsPanel().catch(() => {});
+  };
   input.addEventListener("input", refresh);
   input.addEventListener("keyup", refresh);
   input.addEventListener("click", refresh);
   input.addEventListener("blur", () => {
-    setTimeout(hidePromptSuggest, 400);
+    setTimeout(() => {
+      hidePromptSuggest();
+      $("#chat-workflow-args")?.classList.add("hidden");
+    }, 400);
   });
-  input.addEventListener("focus", () => updatePromptSuggest().catch(() => {}));
+  input.addEventListener("focus", refresh);
   ensureMcpPrompts().catch(() => {});
 }
 

@@ -42,3 +42,12 @@ def test_islping_pod_prefetch():
 def test_islping_run_fabric_kv_prefetch():
     calls = plan_prompt_prefetch("run islping fabric=pod-1")
     assert calls and calls[0]["name"] == "start_workflow"
+
+def test_islping_run_namespace_fabric_kv_prefetch():
+    calls = plan_prompt_prefetch("run islping namespace=eda fabric=pod-1")
+    assert calls and calls[0]["name"] == "start_workflow"
+    assert calls[0]["arguments"]["name"] == "islping"
+    inner = calls[0]["arguments"]["arguments"]
+    assert inner.get("namespace") == "eda"
+    assert inner.get("fabric") == "pod-1"
+

@@ -414,6 +414,14 @@
             <p>Ask about your EDA cluster, transactions, or MCP tools. Reasoning and tool picks appear before each answer. I can call MCP tools and search the web.</p>
           </div>
         </div>
+        
+        <div id="chat-workflow-args" class="chat-workflow-args hidden" aria-label="Workflow arguments">
+          <div class="chat-workflow-args-header">
+            <span id="chat-workflow-args-title" class="chat-workflow-args-title">Arguments</span>
+            <span class="muted chat-workflow-args-legend"><span class="required-asterisk">*</span> required · click to insert</span>
+          </div>
+          <div id="chat-workflow-args-chips" class="chat-workflow-args-chips"></div>
+        </div>
         <ul id="chat-prompt-suggest" class="chat-prompt-suggest hidden" role="listbox" aria-label="Prompt suggestions"></ul>
         <div class="chat-composer">
           <div class="chat-composer-input-wrap">
@@ -470,7 +478,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=119"></script>
+  <script src="/static/app.js?v=120"></script>
 
   <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">

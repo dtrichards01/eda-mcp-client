@@ -546,6 +546,51 @@ textarea { font-family: ui-monospace, monospace; resize: vertical; }
 .chat-composer-input-wrap {
   position: relative;
 }
+
+.chat-workflow-args {
+  flex-shrink: 0;
+  margin: 0 0.75rem 0.35rem;
+  padding: 0.5rem 0.65rem;
+  background: #0c1522;
+  border: 1px solid rgba(110, 168, 255, 0.35);
+  border-radius: 8px;
+}
+.chat-workflow-args.hidden { display: none; }
+.chat-workflow-args-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.4rem;
+}
+.chat-workflow-args-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+.chat-workflow-args-legend { font-size: 0.7rem; }
+.chat-workflow-args-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.chat-arg-chip {
+  font-family: ui-monospace, monospace;
+  font-size: 0.75rem;
+  padding: 0.25rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid rgba(110, 168, 255, 0.45);
+  background: #152238;
+  color: #dbeafe;
+  cursor: pointer;
+}
+.chat-arg-chip:hover { background: #1c3358; border-color: var(--accent); }
+.chat-arg-chip.used {
+  opacity: 0.55;
+  border-style: dashed;
+}
+.chat-arg-chip .chip-name { font-weight: 600; }
+
 .chat-prompt-suggest {
   flex-shrink: 0;
   margin: 0 0.75rem 0.5rem;
