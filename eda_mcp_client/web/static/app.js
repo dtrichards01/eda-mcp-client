@@ -1779,6 +1779,8 @@ function selectWorkflowEntry(entry, li) {
   $("#workflow-desc").textContent = `${entry.description || ""} (start_workflow${wf})`.trim();
   buildWorkflowWizardFields(entry);
   $("#run-workflow").disabled = false;
+  const confirmBtn = $("#confirm-workflow");
+  if (confirmBtn) confirmBtn.disabled = false;
 }
 
 
@@ -1786,7 +1788,7 @@ $("#run-workflow").onclick = async () => {
   if (!selectedWorkflowEntry) return;
   try {
     syncWorkflowArgsFromWizard();
-    const args = collectFormValues();
+    const args = collectWorkflowFormValues();
     const defName = selectedWorkflowEntry.workflow_definition || selectedWorkflowEntry.name;
     showOutput(`Starting ${defName} (dry-run)…`);
     const result = await api("/api/tools/call", {
@@ -1814,6 +1816,35 @@ $("#run-workflow").onclick = async () => {
         }))
       );
     }
+  } catch (e) {
+    showOutput(e.message, true);
+  }
+};
+
+
+$("#confirm-workflow").onclick = async () => {
+  if (!selectedWorkflowEntry) return;
+  try {
+    syncWorkflowArgsFromWizard();
+    const args = collectWorkflowFormValues();
+    const defName = selectedWorkflowEntry.workflow_definition || selectedWorkflowEntry.name;
+    showOutput(`Applying ${defName}…`);
+    const result = await api("/api/tools/call", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "start_workflow",
+        arguments: { name: defName, arguments: args, dry_run: false },
+      }),
+    });
+    const payload = result?.structuredContent || result;
+    if (result?.isError || payload?.executor === false) {
+      await showToolOutput("start_workflow", toolResultErrorText(result), true);
+      return;
+    }
+    workflowPending = null;
+    workflowApplied = true;
+    await showToolOutput("start_workflow", payload, false);
+    showOutput(payload?.reply || "Workflow applied.", false);
   } catch (e) {
     showOutput(e.message, true);
   }

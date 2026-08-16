@@ -225,6 +225,41 @@ def _is_resource_name_token(candidate: str) -> bool:
     return lower.startswith(_RESOURCE_NAME_PREFIXES)
 
 
+
+_INTERFACE_INSTANCE_PREFIX_RE = re.compile(
+    r"^(?:eth|ethernet|irb|lag|lo|system|mgmt|port|loopback|netw)",
+    re.I,
+)
+
+
+def _looks_like_interface_instance_name(token: str) -> bool:
+    t = (token or "").strip()
+    if not t:
+        return False
+    if "/" in t or "." in t:
+        return True
+    return bool(_INTERFACE_INSTANCE_PREFIX_RE.match(t.lower()))
+
+
+def _parse_node_suffix_for_interface_list(query: str) -> str | None:
+    """show interfaces leaf-1 without for/on prefix."""
+    q = (query or "").strip()
+    m = re.search(
+        r"\b(?:show|list|display|get|fetch)(?:\s+me)?\s+(?:all\s+)?interfaces?\s+([a-zA-Z][a-zA-Z0-9_.-]+)\s*\.?\s*$",
+        q,
+        re.I,
+    )
+    if not m:
+        return None
+    cand = m.group(1)
+    if cand.lower() in _FOR_STOPWORDS:
+        return None
+    if _looks_like_interface_instance_name(cand):
+        return None
+    if _is_resource_name_token(cand):
+        return None
+    return cand
+
 def _parse_for_on_node(query: str, current_name: str | None) -> tuple[str | None, str | None]:
     """Extract node from show/list for|on <node> when token is not a resource name."""
     q = query or ""
@@ -368,6 +403,10 @@ def parse_query_filters(query: str) -> QueryFilters:
         if m_oper2:
             oper_filter = m_oper2.group(1)
 
+    if not node:
+        scoped = _parse_node_suffix_for_interface_list(q)
+        if scoped:
+            node = scoped
     if not node:
         parsed_node, name = _parse_for_on_node(q, name)
         if parsed_node:

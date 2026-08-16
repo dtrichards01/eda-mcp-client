@@ -20,6 +20,8 @@ def test_interfaces_for_node_routing():
         "how interfaces for leaf-1",
         "show interfaces for leaf-1",
         "show interfaces on leaf-1",
+        "show interfaces leaf-1",
+        "show interface leaf-1",
         "show defaultbgppeer for leaf-1",
     ):
         assert parse_services_overview_filters(q).to_dict() == {}, q
