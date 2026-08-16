@@ -1104,6 +1104,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     if (tab.dataset.tab === "transactions" && !cachedTransactions.length) {
       loadTransactionList().catch((e) => showOutput(e.message, true));
     }
+    if (tab.dataset.tab === "workflows") loadWorkflows().catch((e) => showOutput(e.message, true));
     if (tab.dataset.tab === "templates") loadVnetTemplates().catch((e) => showOutput(e.message, true));
     if (tab.dataset.tab === "eql") initEqlTab();
     if (tab.dataset.tab === "resources" && !$("#resource-list")?.children.length) {
@@ -1708,6 +1709,86 @@ async function loadResources() {
 }
 
 let cachedPromptCatalog = null;
+let cachedWorkflowCatalog = null;
+let selectedWorkflowEntry = null;
+
+
+async function ensureWorkflowCatalog() {
+  if (cachedWorkflowCatalog) return cachedWorkflowCatalog;
+  cachedWorkflowCatalog = await api("/api/diagnostic-workflows");
+  return cachedWorkflowCatalog;
+}
+
+function collectWorkflowFormValues() {
+  const fields = $("#workflow-wizard-fields");
+  const args = {};
+  if (!fields) return args;
+  fields.querySelectorAll("[data-arg]").forEach((el) => {
+    const key = el.dataset.arg;
+    if (el.multiple) {
+      const selected = Array.from(el.selectedOptions).map((o) => o.value).filter(Boolean);
+      if (selected.length) args[key] = selected.join(",");
+    } else {
+      const val = (el.value || "").trim();
+      if (val) args[key] = val;
+    }
+  });
+  return args;
+}
+
+function syncWorkflowArgsFromWizard() {
+  const ta = $("#workflow-args");
+  if (ta) ta.value = JSON.stringify(collectWorkflowFormValues(), null, 2);
+}
+
+async function buildWorkflowWizardFields(entry) {
+  const wrap = $("#workflow-wizard-fields");
+  const ta = $("#workflow-args");
+  if (!wrap || !entry) return;
+  wrap.innerHTML = "";
+  const schema = entry.form_schema || entry.arguments || [];
+  if (!schema.length) {
+    wrap.innerHTML = '<p class="muted">No arguments required.</p>';
+    if (ta) ta.value = "{}";
+    return;
+  }
+  let namespace = "eda";
+  const nsField = schema.find((f) => f.widget === "namespace" || f.name === "namespace");
+  if (nsField && nsField.default) namespace = nsField.default;
+  for (const field of schema) {
+    await renderFormField(field, wrap, namespace);
+    const lastLabel = wrap.lastElementChild;
+    if (lastLabel) {
+      lastLabel.querySelectorAll("input,select").forEach((inp) => {
+        inp.removeEventListener("input", syncPromptArgsFromWizard);
+        inp.removeEventListener("change", syncPromptArgsFromWizard);
+        inp.addEventListener("input", syncWorkflowArgsFromWizard);
+        inp.addEventListener("change", syncWorkflowArgsFromWizard);
+      });
+    }
+  }
+  syncWorkflowArgsFromWizard();
+}
+
+function selectWorkflowEntry(entry, li) {
+  selectedWorkflowEntry = entry;
+  $("#workflow-list")?.querySelectorAll("li").forEach((n) => n.classList.remove("active"));
+  if (li) li.classList.add("active");
+  $("#workflow-title").textContent = entry.title || listItemLabel(entry);
+  const wf = entry.workflow_definition ? ` → ${entry.workflow_definition}` : "";
+  $("#workflow-desc").textContent = `${entry.description || ""} (start_workflow${wf})`.trim();
+  buildWorkflowWizardFields(entry);
+  $("#run-workflow").disabled = false;
+}
+
+async function loadWorkflows() {
+  const data = await ensureWorkflowCatalog();
+  const workflows = (data && data.workflows) ? data.workflows : [];
+  renderList($("#workflow-list"), workflows, (entry, li) => {
+    selectWorkflowEntry(entry, li);
+  }, (w) => w.name);
+}
+
 
 async function ensurePromptCatalog() {
   if (cachedPromptCatalog) return cachedPromptCatalog;

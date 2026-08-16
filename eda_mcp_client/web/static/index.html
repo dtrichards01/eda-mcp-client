@@ -29,6 +29,7 @@
       <button class="tab" data-tab="eql">EQL</button>
       <button class="tab" data-tab="transactions">Transactions</button>
       <button class="tab" data-tab="tools">Tools</button>
+      <button class="tab" data-tab="workflows">Workflows</button>
       <button class="tab" data-tab="prompts">Prompts</button>
       <button class="tab" data-tab="templates">Templates</button>
       <button class="tab" data-tab="resources">Resources</button>
@@ -436,6 +437,35 @@
       </div>
     </section>
 
+    
+    <section id="panel-workflows" class="panel">
+      <div class="split">
+        <div class="list-pane">
+          <div class="pane-header">
+            <h2>Diagnostic workflows</h2>
+            <button id="refresh-workflows" class="btn secondary">Refresh</button>
+          </div>
+          <p class="muted pane-hint">Run via <code>start_workflow</code> (dry-run default). Discovery templates live on cluster as <code>MCPPromptTemplate</code> CRs.</p>
+          <ul id="workflow-list" class="item-list"></ul>
+        </div>
+        <div class="detail-pane">
+          <h2 id="workflow-title">Select a workflow</h2>
+          <p id="workflow-desc" class="muted"></p>
+          <p class="template-required-hint muted">Fields marked with <span class="required-asterisk">*</span> are required.</p>
+          <div class="prompt-detail-body scroll-region">
+            <div id="workflow-wizard-fields" class="prompt-wizard-fields"></div>
+            <details class="prompt-advanced">
+              <summary>Advanced (JSON)</summary>
+              <textarea id="workflow-args" rows="6" spellcheck="false">{}</textarea>
+            </details>
+          </div>
+          <div class="prompt-actions">
+            <button id="run-workflow" class="btn primary" disabled>Run workflow (dry-run)</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section id="panel-prompts" class="panel">
       <div class="split">
         <div class="list-pane">
@@ -443,7 +473,7 @@
             <h2>MCP Prompts</h2>
             <button id="refresh-prompts" class="btn secondary">Refresh</button>
           </div>
-          <p class="muted pane-hint">Registered on cluster via <code>MCPPromptTemplate</code> CRs (<code>prompts/list</code>).</p>
+          <p class="muted pane-hint">Deploy and fabric prompts only (<code>run_eda_prompt</code>). Diagnostics are on the <strong>Workflows</strong> tab.</p>
           <ul id="prompt-list" class="item-list"></ul>
         </div>
         <div class="detail-pane">
@@ -478,7 +508,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=122"></script>
+  <script src="/static/app.js?v=123"></script>
 
   <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">

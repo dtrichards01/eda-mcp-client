@@ -261,13 +261,53 @@ def _is_toponode_row(row: dict[str, Any], kind_label: str, cr_key: str | None) -
     return cr_key == "toponode" or kind == "toponode"
 
 
+
+
+def _interface_member_oper_state(row: dict[str, Any]) -> str | None:
+    """Interface CR oper-state from status.members[].operationalState."""
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    members = status.get("members")
+    if not isinstance(members, list):
+        return None
+    states: list[str] = []
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        for key in ("operationalState", "oper-state", "operState", "oper_state"):
+            val = member.get(key)
+            if val is not None and str(val).strip():
+                states.append(str(val).strip())
+                break
+    if not states:
+        return None
+    lowered = [s.lower() for s in states]
+    if any(any(t in s for t in ("down", "fail", "error", "critical")) for s in lowered):
+        bad = next(s for s in lowered if any(t in s for t in ("down", "fail", "error", "critical")))
+        return states[lowered.index(bad)]
+    return states[0]
+
+
+def _is_interface_row(row: dict[str, Any], kind_label: str, cr_key: str | None) -> bool:
+    kind = str(row.get("kind") or kind_label or "").lower().replace(" ", "")
+    return cr_key == "interface" or kind == "interface"
+
 def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
     ns, name = _ns_name(row)
     resolved = resolve_cr(kind_label) or resolve_cr((row.get("kind") or kind_label))
     cr_key = resolved.key if resolved else None
     is_node = _is_toponode_row(row, kind_label, cr_key)
+    is_interface = _is_interface_row(row, kind_label, cr_key)
     health = health_badge(row)
     chips = status_chips(row, limit=6)
+    iface_oper = _interface_member_oper_state(row) if is_interface else None
+    if iface_oper:
+        oper_tone = "ok" if "up" in iface_oper.lower() else ("bad" if any(t in iface_oper.lower() for t in ("down", "fail", "error")) else "warn")
+        health = {
+            "level": "healthy" if oper_tone == "ok" else ("unhealthy" if oper_tone == "bad" else "degraded"),
+            "label": iface_oper,
+        }
+        if not any(c.get("label", "").lower().startswith("oper") for c in chips):
+            chips.insert(0, {"label": "oper-state", "value": iface_oper, "tone": oper_tone})
     sync = sync_state(row)
     sync_accent = "neutral"
     if is_node:

@@ -241,7 +241,7 @@ def _list_resource_args(query: str, cr_key: str) -> dict[str, Any]:
         args["name"] = filters.name
     if filters.fabric:
         args["fabric"] = filters.fabric
-    if _is_list_all_query(query) or (not filters.name and _is_list_query(query)):
+    if _is_list_all_query(query):
         args["show_all"] = True
     return args
 
@@ -1368,9 +1368,13 @@ def _looks_like_instance_name(token: str) -> bool:
     t = (token or "").strip()
     if not t or " " in t:
         return False
+    if _is_cr_type_name(t):
+        return False
     if re.search(r"[-_.]\d", t):
         return True
     if re.search(r"\d", t) and re.search(r"[-_]", t):
+        return True
+    if re.match(r"^[a-z][a-z0-9]*-[a-z0-9][a-z0-9_-]*$", t, re.I):
         return True
     return False
 

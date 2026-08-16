@@ -151,3 +151,24 @@ def test_toponode_node_state_fallback_when_sync_missing():
     assert box.get("value") == "Synced"
     assert box.get("tone") == "ok"
     assert not any("node state" in str(c.get("label", "")).lower() for c in card["chips"])
+
+def test_interface_member_oper_state_card():
+    row = {
+        "kind": "Interface",
+        "name": "eth-1",
+        "metadata": {"namespace": "eda", "name": "eth-1"},
+        "status": {
+            "members": [
+                {"node": "leaf-1", "operationalState": "up"},
+                {"node": "leaf-2", "operationalState": "down"},
+            ]
+        },
+    }
+    disp = format_cr_list_display([row], kind="Interface")
+    card = disp["cards"][0]
+    assert card["health"]["label"].lower() == "down"
+    assert card["health"]["level"] == "unhealthy"
+    oper_chips = [c for c in card["chips"] if str(c.get("label", "")).lower().startswith("oper")]
+    assert oper_chips and oper_chips[0]["value"].lower() == "down"
+    assert oper_chips[0]["tone"] == "bad"
+

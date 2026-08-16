@@ -1273,8 +1273,14 @@ async def prompt_form_schema(name: str) -> dict[str, Any]:
             sc = defs_result.get("structuredContent") or defs_result
             if isinstance(sc, dict) and isinstance(sc.get("data"), list):
                 definitions = sc["data"]
+        from eda_mcp_client.web.workflow_wizard import build_workflows_catalog
+
         catalog = build_prompt_catalog(prompts, definitions)
         for p in catalog.get("prompts") or []:
+            if p.get("name") == name:
+                return p
+        wf_catalog = build_workflows_catalog(prompts, definitions)
+        for p in wf_catalog.get("workflows") or []:
             if p.get("name") == name:
                 return p
         if is_diagnostic_prompt(name):
@@ -1420,9 +1426,24 @@ async def workflow_wizard_api() -> dict[str, Any]:
 
 @app.get("/api/diagnostic-workflows")
 async def list_diagnostic_workflows_api() -> dict[str, Any]:
-    """Deprecated alias ??? use /api/workflow-wizard."""
-    data = await workflow_wizard_api()
-    return {"workflows": data.get("diagnostic_workflows") or [], "count": len(data.get("diagnostic_workflows") or [])}
+    """Diagnostic workflows for Workflows tab (start_workflow, dry-run default)."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.workflow_wizard import build_workflows_catalog
+
+    async def _fetch(client):
+        prompts = await client.list_prompts()
+        defs_result = await execute_tool(client, "list_eda_resources", {"resource_type": "workflowdefinition"})
+        definitions = []
+        if isinstance(defs_result, dict):
+            sc = defs_result.get("structuredContent") or defs_result
+            if isinstance(sc, dict) and isinstance(sc.get("data"), list):
+                definitions = sc["data"]
+        return build_workflows_catalog(prompts, definitions)
+
+    try:
+        return await with_client(_fetch)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/prompts")

@@ -62,6 +62,22 @@ def mcp_prompt_entries(prompts: list[Any]) -> list[dict[str, Any]]:
     return rows
 
 
+
+
+def build_workflows_catalog(
+    mcp_prompts: list[Any],
+    definitions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Workflows tab: diagnostic MCP prompts executed via start_workflow."""
+    workflows = [
+        enrich_prompt_entry(row, definitions)
+        for row in mcp_prompt_entries(mcp_prompts)
+        if is_diagnostic_prompt(str(row.get("name") or ""))
+    ]
+    workflows.sort(key=lambda r: (r.get("title") or r.get("name") or "").lower())
+    return {"workflows": workflows, "count": len(workflows)}
+
+
 def build_prompt_catalog(
     mcp_prompts: list[Any],
     definitions: list[dict[str, Any]],
@@ -70,6 +86,7 @@ def build_prompt_catalog(
     prompts = [
         enrich_prompt_entry(row, definitions)
         for row in mcp_prompt_entries(mcp_prompts)
+        if not is_diagnostic_prompt(str(row.get("name") or ""))
     ]
     prompts.sort(key=lambda r: (r.get("title") or r.get("name") or "").lower())
     return {"prompts": prompts, "count": len(prompts)}

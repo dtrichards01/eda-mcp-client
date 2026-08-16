@@ -240,16 +240,29 @@ def test_bgp_state_followup_from_context() -> None:
     views = [c["arguments"]["view"] for c in plan.tool_calls]
     assert "bgp_peer_session_state" in views
 
-def test_show_interfaces_same_as_show_all_interfaces():
+def test_show_interfaces_routes_to_list_without_show_all_flag():
     from eda_mcp_client.web.query_resolver import _list_resource_args
 
     plain = plan_list_query("show interfaces")
-    all_q = plan_list_query("show all interfaces")
     assert plain and plain.tool_calls
+    assert plain.tool_calls[0]["name"] == "list_eda_resources"
+    assert plain.tool_calls[0]["arguments"]["resource_type"] == "interface"
+    assert not plain.tool_calls[0]["arguments"].get("show_all")
+    assert not _list_resource_args("show interfaces", "interface").get("show_all")
+
+
+def test_show_all_interfaces_sets_show_all():
+    all_q = plan_list_query("show all interfaces")
     assert all_q and all_q.tool_calls
-    assert plain.tool_calls[0]["arguments"].get("show_all") is True
     assert all_q.tool_calls[0]["arguments"].get("show_all") is True
-    assert _list_resource_args("show interfaces", "interface").get("show_all") is True
+
+
+def test_show_link_instance_routes_to_detail_not_list():
+    from eda_mcp_client.web.tool_router import auto_tool_calls_for_query
+
+    auto = auto_tool_calls_for_query("show link-a")
+    assert auto and auto[0]["name"] == "get_eda_cr"
+    assert auto[0]["arguments"]["name"] == "link-a"
 
 
 def test_show_topnodes_routes_to_list_not_detail():
