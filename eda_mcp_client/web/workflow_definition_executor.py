@@ -7,6 +7,12 @@ from typing import Any, Callable, Awaitable
 
 from eda_mcp_client.web.workflow_definitions import resolve_workflow_definition_name
 from eda_mcp_client.web.transaction_args import normalize_trans_post_transaction
+from eda_mcp_client.web.workflow_cr import (
+    CREATE_WORKFLOW_MCP_TOOL,
+    build_workflow_cr,
+    diagnostic_run_tool,
+    start_diagnostic_workflow,
+)
 from eda_mcp_client.web.workflow_executor import (
     ExecuteFn,
     _err,
@@ -159,62 +165,111 @@ async def start_workflow(
         )
     else:
         args = normalize_workflow_input_args(wf_key, args)
+    resolved_name = _wf_def_name(wf_def) or definition_name
+    kind = flow.get('kind') or 'resource'
+    if is_diagnostic_prompt(wf_key):
+        try:
+            workflow_cr = build_workflow_cr(wf_def, args)
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc), 'trace': trace}
+        meta = workflow_cr.get('metadata') if isinstance(workflow_cr.get('metadata'), dict) else {}
+        wf_ns = str(meta.get('namespace') or '-')
+        wf_instance = str(meta.get('name') or '-')
+        input_keys = list((workflow_cr.get('spec') or {}).get('input') or {})
+        if dry_run:
+            summary = (
+                'Dry-run for workflow **' + resolved_name + '** (creates Workflow CR, not ' + kind + ' via transaction).'
+                + '\n\nWorkflow instance: ' + wf_instance + ' in namespace ' + wf_ns + '.'
+                + '\n\nspec.type: ' + resolved_name + '; spec.input keys: ' + str(input_keys) + '.'
+                + '\n\nWorkflow input CRs cannot use trans-post-transaction on EDA. Reply **confirm** to run via ' + (diagnostic_run_tool(wf_key) or CREATE_WORKFLOW_MCP_TOOL) + ' (if installed) or kubectl apply of the Workflow CR.'
+            )
+            return {
+                'ok': True,
+                'dry_run': True,
+                'workflow_definition': resolved_name,
+                'workflow_cr': workflow_cr,
+                'input_cr': workflow_cr,
+                'summary': summary,
+                'trace': trace,
+                'workflow_create_tool': CREATE_WORKFLOW_MCP_TOOL,
+            }
+        outcome = await start_diagnostic_workflow(
+            execute, client, workflow_key=wf_key, workflow_cr=workflow_cr,
+        )
+        trace.extend(outcome.get('trace') or [])
+        if not outcome.get('ok'):
+            return {
+                'ok': False,
+                'error': outcome.get('error') or 'Workflow CR create failed',
+                'trace': trace,
+                'workflow_definition': resolved_name,
+                'workflow_cr': workflow_cr,
+            }
+        summary = 'Workflow **' + resolved_name + '** started (created Workflow CR ' + wf_instance + ' in ' + wf_ns + ').'
+        return {
+            'ok': True,
+            'dry_run': False,
+            'workflow_definition': resolved_name,
+            'workflow_cr': workflow_cr,
+            'input_cr': workflow_cr,
+            'summary': summary,
+            'trace': trace,
+            'workflow_create_tool': CREATE_WORKFLOW_MCP_TOOL,
+        }
+
     try:
         input_cr = build_workflow_input_cr(wf_def, args)
     except ValueError as exc:
-        return {"ok": False, "error": str(exc), "trace": trace}
+        return {'ok': False, 'error': str(exc), 'trace': trace}
 
-    flow = (wf_def.get("spec") or {}).get("flowDefinitionResource") or {}
-    resolved_name = _wf_def_name(wf_def) or definition_name
-    kind = flow.get("kind") or "resource"
-    phase = "dry-run" if dry_run else "apply"
-    desc = f"Start workflow {resolved_name} ({kind}) {phase}"
+    phase = 'dry-run' if dry_run else 'apply'
+    desc = 'Start workflow ' + resolved_name + ' (' + kind + ') ' + phase
     tx_args, _ = normalize_trans_post_transaction({
-        "description": desc,
-        "dryRun": bool(dry_run),
-        "crs": [{"type": {"create": {"value": input_cr}}}],
+        'description': desc,
+        'dryRun': bool(dry_run),
+        'crs': [{'type': {'create': {'value': input_cr}}}],
     })
-    tx_result = await execute(client, "trans-post-transaction", tx_args)
+    tx_result = await execute(client, 'trans-post-transaction', tx_args)
     trace.append({
-        "name": "trans-post-transaction",
-        "arguments": tx_args,
-        "phase": "start-workflow",
-        "result": tx_result,
-        "error": _err(tx_result),
+        'name': 'trans-post-transaction',
+        'arguments': tx_args,
+        'phase': 'start-workflow',
+        'result': tx_result,
+        'error': _err(tx_result),
     })
     tx_err = _err(tx_result)
-    if isinstance(tx_result, dict) and (tx_result.get("isError") or tx_err):
+    if isinstance(tx_result, dict) and (tx_result.get('isError') or tx_err):
         return {
-            "ok": False,
-            "error": tx_err or "trans-post-transaction failed",
-            "trace": trace,
-            "transaction_id": _transaction_id(tx_result),
-            "input_cr": input_cr,
-            "workflow_definition": resolved_name,
+            'ok': False,
+            'error': tx_err or 'trans-post-transaction failed',
+            'trace': trace,
+            'transaction_id': _transaction_id(tx_result),
+            'input_cr': input_cr,
+            'workflow_definition': resolved_name,
         }
 
     tx_id = _transaction_id(tx_result)
     if dry_run:
         summary = (
-            f"Dry-run submitted for workflow **{resolved_name}** (creates `{kind}`)."
-            + (f" Transaction ID: **{tx_id}**." if tx_id else "")
-            + f"\n\nInput CR namespace: `{input_cr.get('metadata', {}).get('namespace', '—')}`."
-            + "\n\nReply **confirm** to apply or adjust args and start again."
+            'Dry-run submitted for workflow **' + resolved_name + '** (creates ' + kind + ').'
+            + (' Transaction ID: **' + str(tx_id) + '**.' if tx_id else '')
+            + '\n\nInput CR namespace: ' + str(input_cr.get('metadata', {}).get('namespace', '-')) + '.'
+            + '\n\nReply **confirm** to apply or adjust args and start again.'
         )
     else:
         summary = (
-            f"Workflow **{resolved_name}** started (creates `{kind}`)."
-            + (f" Transaction ID: **{tx_id}**." if tx_id else "")
+            'Workflow **' + resolved_name + '** started (creates ' + kind + ').'
+            + (' Transaction ID: **' + str(tx_id) + '**.' if tx_id else '')
         )
     return {
-        "ok": True,
-        "dry_run": dry_run,
-        "workflow_definition": resolved_name,
-        "input_cr": input_cr,
-        "transaction_id": tx_id,
-        "summary": summary,
-        "trace": trace,
-        "tx_args": tx_args,
+        'ok': True,
+        'dry_run': dry_run,
+        'workflow_definition': resolved_name,
+        'input_cr': input_cr,
+        'transaction_id': tx_id,
+        'summary': summary,
+        'trace': trace,
+        'tx_args': tx_args,
     }
 
 
@@ -278,6 +333,8 @@ async def try_start_workflow(
             "prompt": f"workflow:{outcome.get('workflow_definition', name)}",
             "workflow_definition": outcome.get("workflow_definition", name),
             "tx_args": outcome.get("tx_args"),
+            "workflow_cr": outcome.get("workflow_cr"),
+            "workflow_create_tool": outcome.get("workflow_create_tool"),
         }
     return payload
 

@@ -1585,13 +1585,20 @@ def _workflow_dry_run_chat_return(
 
 
 def _workflow_pending_from_dry_run(pname: str, dry: dict[str, Any]) -> dict[str, Any]:
-    pending: dict[str, Any] = {"tx_args": dry.get("tx_args")}
+    pending: dict[str, Any] = {}
+    if isinstance(dry.get("workflow_cr"), dict):
+        pending["workflow_cr"] = dry["workflow_cr"]
+        pending["workflow_create_tool"] = dry.get("workflow_create_tool")
+        pending["workflow_definition"] = dry.get("workflow_definition")
+    if dry.get("tx_args") is not None:
+        pending["tx_args"] = dry.get("tx_args")
     if pname.startswith("workflow:"):
-        pending["workflow_definition"] = pname.split(":", 1)[1]
+        pending.setdefault("workflow_definition", pname.split(":", 1)[1])
         pending["prompt"] = pname
     else:
         pending["prompt"] = pname
-        args = (dry.get("tx_args") or {}).get("crs") or []
+        if "workflow_cr" not in pending:
+            args = (dry.get("tx_args") or {}).get("crs") or []
         if args and isinstance(args[0], dict):
             cr = (args[0].get("type") or {}).get("create", {}).get("value") or {}
             meta = cr.get("metadata") if isinstance(cr.get("metadata"), dict) else {}

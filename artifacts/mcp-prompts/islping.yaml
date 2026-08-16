@@ -47,9 +47,9 @@ spec:
           Diagnostic workflow **ISL Ping** (`islping`).
 
           Discovery-only MCP prompt. The Prompts tab and chat execute via
-          `start_workflow` + `trans-post-transaction` (dry-run first).
+          `start_workflow` (Workflow CR preview; confirm applies via run-isl-ping or kubectl).
 
-          Arguments map to the WorkflowDefinition input CR:
+          Arguments map to Workflow.spec.input (WorkflowDefinition name as spec.type):
           namespace={{namespace}}, fabric={{fabric}},
           addressFamily={{addressFamily}}, count={{count}},
           isls={{isls}}, islSelectors={{islSelectors}},

@@ -42,3 +42,41 @@ def test_build_workflow_input_cr_has_real_gvk_for_islping():
     assert "{{" not in cr["apiVersion"]
     assert "{{" not in cr["kind"]
 
+
+
+def test_build_workflow_cr_maps_spec_input():
+    from eda_mcp_client.web.workflow_cr import build_workflow_cr
+    wf_def = {'metadata': {'name': 'fabrics-islping'}, 'spec': {'namespaced': True, 'flowDefinitionResource': {'group': 'fabrics.eda.nokia.com', 'version': 'v1', 'kind': 'IslPing'}}}
+    cr = build_workflow_cr(wf_def, {'namespace': 'eda', 'fabric': 'pod-1', 'count': 1})
+    assert cr['kind'] == 'Workflow'
+    assert cr['spec']['type'] == 'fabrics-islping'
+    assert cr['spec']['input']['fabric'] == 'pod-1'
+
+
+def test_start_workflow_diagnostic_uses_workflow_cr(monkeypatch):
+    import asyncio
+    from eda_mcp_client.web.workflow_definition_executor import start_workflow
+    wf_def = {'metadata': {'name': 'fabrics-islping'}, 'spec': {'namespaced': True, 'flowDefinitionResource': {'group': 'fabrics.eda.nokia.com', 'version': 'v1', 'kind': 'IslPing'}}}
+    async def fake_fetch(execute, client, name, **kwargs):
+        return wf_def
+    async def fake_execute(client, tool, args):
+        raise AssertionError(tool)
+    monkeypatch.setattr('eda_mcp_client.web.workflow_definition_executor.fetch_workflow_definition', fake_fetch)
+    outcome = asyncio.run(start_workflow(fake_execute, object(), definition_name='islping', user_args={'namespace': 'eda', 'fabric': 'pod-1'}, dry_run=True))
+    assert outcome['ok']
+    assert outcome.get('workflow_cr')['kind'] == 'Workflow'
+    assert 'trans-post-transaction' not in str(outcome.get('trace'))
+
+def test_diagnostic_run_tool_mapping():
+    from eda_mcp_client.web.workflow_cr import diagnostic_run_tool
+
+    assert diagnostic_run_tool("islping") == "run-isl-ping"
+    assert diagnostic_run_tool("ping") == "run-oam-ping"
+
+
+def test_workflow_input_from_cr():
+    from eda_mcp_client.web.workflow_cr import workflow_input_from_cr
+
+    cr = {"spec": {"input": {"islSelectors": ["fabric = pod-1"]}}}
+    assert workflow_input_from_cr(cr)["islSelectors"] == ["fabric = pod-1"]
+

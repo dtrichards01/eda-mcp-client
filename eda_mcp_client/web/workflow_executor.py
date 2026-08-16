@@ -496,6 +496,32 @@ async def _transaction_detail_display(
         return None
 
 
+
+
+async def apply_pending_workflow_cr(
+    execute: ExecuteFn,
+    client: Any,
+    pending: dict[str, Any],
+) -> dict[str, Any]:
+    from eda_mcp_client.web.workflow_cr import CREATE_WORKFLOW_MCP_TOOL, start_diagnostic_workflow
+
+    workflow_cr = pending.get('workflow_cr')
+    if not isinstance(workflow_cr, dict):
+        return {'ok': False, 'error': 'No pending Workflow CR to apply.'}
+    tool = str(pending.get('workflow_create_tool') or CREATE_WORKFLOW_MCP_TOOL)
+    from eda_mcp_client.alarm_monitor.diagnostics import resolve_diagnostic_key
+    wf_key = resolve_diagnostic_key(str(pending.get('workflow_definition') or '')) or ''
+    outcome = await start_diagnostic_workflow(
+        execute, client, workflow_key=wf_key, workflow_cr=workflow_cr,
+    )
+    trace = outcome.get('trace') or []
+    if not outcome.get('ok'):
+        return {'ok': False, 'error': outcome.get('error') or 'Workflow CR create failed', 'trace': trace}
+    def_name = str(pending.get('workflow_definition') or (workflow_cr.get('spec') or {}).get('type') or 'workflow')
+    meta = workflow_cr.get('metadata') if isinstance(workflow_cr.get('metadata'), dict) else {}
+    summary = '**Applied** workflow **' + def_name + '** (Workflow CR ' + str(meta.get('name', '-')) + ' in ' + str(meta.get('namespace', '-')) + ').'
+    return {'ok': True, 'applied': True, 'summary': summary, 'trace': trace, 'workflow_cr': workflow_cr}
+
 async def apply_workflow_confirm(
     execute: ExecuteFn,
     client: Any,
@@ -1153,7 +1179,9 @@ async def try_apply_workflow_confirm(
             phase="apply",
             reasoning="Apply pending vnet template",
         )
-    if has_tx:
+    if has_wf_cr:
+        outcome = await apply_pending_workflow_cr(execute, client, pending)
+    elif has_tx:
         outcome = await apply_workflow_confirm(execute, client, pending)
     else:
         outcome = await apply_pending_fabric_workflow(execute, client, pending)
