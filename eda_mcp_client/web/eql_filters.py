@@ -56,6 +56,8 @@ class QueryFilters:
     prefix: str | None = None
     cleared: str | None = None
     fabric: str | None = None
+    namespace: str | None = None
+    oper_state: str | None = None
 
     def to_dict(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -75,6 +77,10 @@ class QueryFilters:
             out["cleared"] = self.cleared
         if self.fabric:
             out["fabric"] = self.fabric
+        if self.namespace:
+            out["namespace"] = self.namespace
+        if self.oper_state:
+            out["oper_state"] = self.oper_state
         return out
 
     @classmethod
@@ -90,6 +96,8 @@ class QueryFilters:
             prefix=data.get("prefix") or None,
             cleared=data.get("cleared") or None,
             fabric=data.get("fabric") or None,
+            namespace=data.get("namespace") or None,
+            oper_state=data.get("oper_state") or None,
         )
 
 
@@ -342,6 +350,24 @@ def parse_query_filters(query: str) -> QueryFilters:
     prefix_info = parse_ip_prefix(q)
     prefix = prefix_info[0] if prefix_info else None
 
+
+    ns_filter: str | None = None
+    m_ns = re.search(r"\b(?:in|namespace)\s+([a-zA-Z][a-zA-Z0-9_.-]+)\b", q, re.I)
+    if m_ns and m_ns.group(1).lower() not in _FOR_STOPWORDS:
+        ns_filter = m_ns.group(1)
+
+    oper_filter: str | None = None
+    m_oper = re.search(
+        r"\b(?:oper(?:ational)?[- ]?state|state)\s+(up|down|degraded|failed|unknown|ready|active)\b",
+        ql,
+    )
+    if m_oper:
+        oper_filter = m_oper.group(1)
+    else:
+        m_oper2 = re.search(r"\boper\s+(up|down)\b", ql)
+        if m_oper2:
+            oper_filter = m_oper2.group(1)
+
     if not node:
         parsed_node, name = _parse_for_on_node(q, name)
         if parsed_node:
@@ -365,6 +391,8 @@ def parse_query_filters(query: str) -> QueryFilters:
         prefix=prefix,
         cleared=cleared,
         fabric=fabric,
+        namespace=ns_filter,
+        oper_state=oper_filter,
     )
 
 

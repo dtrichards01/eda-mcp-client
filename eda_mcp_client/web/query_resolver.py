@@ -241,8 +241,14 @@ def _list_resource_args(query: str, cr_key: str) -> dict[str, Any]:
         args["name"] = filters.name
     if filters.fabric:
         args["fabric"] = filters.fabric
+    if filters.namespace:
+        args["namespace"] = filters.namespace
+    if filters.oper_state:
+        args["oper_state"] = filters.oper_state
     if _is_list_all_query(query):
         args["show_all"] = True
+    else:
+        args["max_display"] = 50
     return args
 
 def _is_list_all_query(query: str) -> bool:
@@ -1481,6 +1487,25 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
         if not is_services_overview_query(query):
             return None
 
+    qualified_early = _match_qualified_interface(q)
+    if qualified_early and qualified_early in CR_BY_KEY:
+        return PrefetchPlan(tool_calls=[{
+            "id": f"auto-{qualified_early}",
+            "name": "list_eda_resources",
+            "arguments": _list_resource_args(query, qualified_early),
+        }])
+
+    cr_early = match_cr_from_query(query)
+    if cr_early:
+        plan = PrefetchPlan(tool_calls=[{
+            "id": f"auto-{cr_early.key}",
+            "name": "list_eda_resources",
+            "arguments": _list_resource_args(query, cr_early.key),
+        }])
+        if re.match(r"^\s*get\b", query, re.I):
+            plan.suggestions = _list_command_suggestions(cr_early)
+        return plan
+
     reg_plan = plan_eql_registry_query(query)
     if reg_plan:
         return _with_get_suggestions(query, reg_plan)
@@ -1519,17 +1544,6 @@ def plan_list_query(query: str) -> PrefetchPlan | None:
     # MPLS/LDP mentioned without "interface" — suggest rather than generic list
     if (_has_token(q, "mpls") or _has_ldp(q)) and not _has_interface(q):
         return PrefetchPlan(suggestions=_mpls_suggestions(), ambiguous=True)
-
-    cr = match_cr_from_query(query)
-    if cr:
-        plan = PrefetchPlan(tool_calls=[{
-            "id": f"auto-{cr.key}",
-            "name": "list_eda_resources",
-            "arguments": _list_resource_args(query, cr.key),
-        }])
-        if re.match(r"^\s*get\b", query, re.I):
-            plan.suggestions = _list_command_suggestions(cr)
-        return plan
 
     # Generic "interfaces" with no qualifier already handled by catalog; if interface token but ambiguous qualifiers
     if _has_interface(q) and any(w in q for w in ("mpls", "ldp", "ospf", "routing")):

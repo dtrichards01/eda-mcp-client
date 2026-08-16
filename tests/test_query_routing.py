@@ -248,7 +248,10 @@ def test_show_interfaces_routes_to_list_without_show_all_flag():
     assert plain.tool_calls[0]["name"] == "list_eda_resources"
     assert plain.tool_calls[0]["arguments"]["resource_type"] == "interface"
     assert not plain.tool_calls[0]["arguments"].get("show_all")
-    assert not _list_resource_args("show interfaces", "interface").get("show_all")
+    assert plain.tool_calls[0]["arguments"].get("max_display") == 50
+    args = _list_resource_args("show interfaces", "interface")
+    assert not args.get("show_all")
+    assert args.get("max_display") == 50
 
 
 def test_show_all_interfaces_sets_show_all():

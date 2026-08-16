@@ -1781,6 +1781,44 @@ function selectWorkflowEntry(entry, li) {
   $("#run-workflow").disabled = false;
 }
 
+
+$("#run-workflow").onclick = async () => {
+  if (!selectedWorkflowEntry) return;
+  try {
+    syncWorkflowArgsFromWizard();
+    const args = collectFormValues();
+    const defName = selectedWorkflowEntry.workflow_definition || selectedWorkflowEntry.name;
+    showOutput(`Starting ${defName} (dry-run)…`);
+    const result = await api("/api/tools/call", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "start_workflow",
+        arguments: { name: defName, arguments: args, dry_run: true },
+      }),
+    });
+    const payload = result?.structuredContent || result;
+    if (result?.isError || payload?.executor === false) {
+      await showToolOutput("start_workflow", toolResultErrorText(result), true);
+      return;
+    }
+    if (payload?.workflow_pending) {
+      workflowPending = payload.workflow_pending;
+      workflowApplied = false;
+    }
+    await showToolOutput("start_workflow", payload, false);
+    if (payload?.formatted_tables?.length) {
+      appendFormattedTables(
+        (payload.tool_trace || []).map((e, i) => ({
+          ...e,
+          display: e.display || payload.formatted_tables[i],
+        }))
+      );
+    }
+  } catch (e) {
+    showOutput(e.message, true);
+  }
+};
+
 async function loadWorkflows() {
   const data = await ensureWorkflowCatalog();
   const workflows = (data && data.workflows) ? data.workflows : [];
@@ -4925,15 +4963,48 @@ function renderCrListCards(display) {
   }
 
   paintCards(display.cards || []);
-  filterInput.addEventListener("input", () => {
+  const allItems = display.all_cards || display.cards || [];
+  const namespaces = [...new Set(allItems.map((i) => i.namespace).filter(Boolean))].sort();
+  const nsSelect = document.createElement("select");
+  nsSelect.className = "cr-list-filter cr-list-filter-ns";
+  nsSelect.innerHTML = "<option value=\"\">All namespaces</option>" +
+    namespaces.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
+  toolbar.appendChild(nsSelect);
+  const operSelect = document.createElement("select");
+  operSelect.className = "cr-list-filter cr-list-filter-oper";
+  operSelect.innerHTML = [
+    "<option value=\"\">All oper states</option>",
+    "<option value=\"up\">Oper up / healthy</option>",
+    "<option value=\"down\">Oper down / failed</option>",
+    "<option value=\"degraded\">Degraded / warning</option>",
+  ].join("");
+  toolbar.appendChild(operSelect);
+
+  function cardOperTone(item) {
+    const label = String(item?.health?.label || "").toLowerCase();
+    const chips = item?.chips || [];
+    const operChip = chips.find((c) => String(c.label || "").toLowerCase().startsWith("oper"));
+    const text = (operChip?.value || label || "").toLowerCase();
+    if (text.includes("down") || text.includes("fail") || text.includes("error")) return "down";
+    if (text.includes("degraded") || text.includes("warn") || text.includes("partial")) return "degraded";
+    if (text.includes("up") || text.includes("ready") || text.includes("healthy") || text.includes("active")) return "up";
+    return "";
+  }
+
+  function applyListFilters() {
     const q = filterInput.value.trim().toLowerCase();
-    const pool = display.cards || [];
-    if (!q) {
-      paintCards(pool);
-      return;
-    }
-    paintCards(pool.filter((item) => String(item.name || "").toLowerCase().includes(q)));
-  });
+    const ns = (nsSelect.value || "").trim().toLowerCase();
+    const oper = (operSelect.value || "").trim().toLowerCase();
+    let pool = allItems;
+    if (ns) pool = pool.filter((item) => String(item.namespace || "").toLowerCase() === ns);
+    if (oper) pool = pool.filter((item) => cardOperTone(item) === oper);
+    if (q) pool = pool.filter((item) => String(item.name || "").toLowerCase().includes(q));
+    paintCards(pool);
+  }
+
+  filterInput.addEventListener("input", applyListFilters);
+  nsSelect.addEventListener("change", applyListFilters);
+  operSelect.addEventListener("change", applyListFilters);
 
   if (compareEnabled) {
     getCardCompareState(root);

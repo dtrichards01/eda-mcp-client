@@ -95,6 +95,35 @@ def _belongs_to_fabric(row: dict[str, Any], fabric_name: str) -> bool:
     return False
 
 
+def _row_namespace(row: dict[str, Any]) -> str:
+    ns, _ = _ns_name(row)
+    return ns or ""
+
+
+def _row_oper_text(row: dict[str, Any]) -> str:
+    if _is_interface_row(row, "", "interface"):
+        val = _interface_member_oper_state(row)
+        if val:
+            return val
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    for key in ("oper-state", "operState", "oper_state", "operationalState"):
+        val = status.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return oper_state(row) or ""
+
+
+def _row_oper_matches(row: dict[str, Any], want: str) -> bool:
+    text = _row_oper_text(row).lower()
+    if want in ("up", "healthy", "active", "ready"):
+        return any(t in text for t in ("up", "ready", "healthy", "active", "established", "running"))
+    if want in ("down", "failed", "error"):
+        return any(t in text for t in ("down", "fail", "error", "critical", "unhealthy"))
+    if want in ("degraded", "warning", "partial"):
+        return any(t in text for t in ("degraded", "warning", "partial", "pending"))
+    return want in text
+
+
 def filter_cr_rows(rows: list[dict[str, Any]], filters: dict[str, str] | None) -> list[dict[str, Any]]:
     """Apply chat list filters (node, name) to CR rows client-side."""
     if not filters:
@@ -111,6 +140,14 @@ def filter_cr_rows(rows: list[dict[str, Any]], filters: dict[str, str] | None) -
     if name:
         want = name.lower()
         out = [r for r in out if _row_name(r).lower() == want]
+    namespace = (filters.get("namespace") or "").strip()
+    if namespace:
+        want_ns = namespace.lower()
+        out = [r for r in out if _row_namespace(r).lower() == want_ns]
+    oper = (filters.get("oper_state") or "").strip()
+    if oper:
+        want_oper = oper.lower()
+        out = [r for r in out if _row_oper_matches(r, want_oper)]
     return out
 
 
@@ -124,6 +161,10 @@ def list_filter_label(filters: dict[str, str] | None) -> str | None:
         parts.append(f"fabric {filters['fabric']}")
     if filters.get("name"):
         parts.append(f"name {filters['name']}")
+    if filters.get("namespace"):
+        parts.append(f"namespace {filters['namespace']}")
+    if filters.get("oper_state"):
+        parts.append(f"oper {filters['oper_state']}")
     return ", ".join(parts) if parts else None
 
 def _kind_label(rows: list[dict[str, Any]], kind: str | None) -> str:
@@ -415,7 +456,7 @@ def format_cr_list_display(
         "title": kind_label,
         "kind": kind_label,
         "cards": cards,
-        "all_cards": all_cards if truncated else None,
+        "all_cards": all_cards,
         "all_names": all_names,
         "total_count": total,
         "shown_count": len(cards),

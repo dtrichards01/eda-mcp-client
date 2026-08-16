@@ -992,6 +992,10 @@ async def execute_tool(
             list_filters["name"] = str(arguments["name"])
         if arguments.get("fabric"):
             list_filters["fabric"] = str(arguments["fabric"])
+        if arguments.get("namespace"):
+            list_filters["namespace"] = str(arguments["namespace"])
+        if arguments.get("oper_state"):
+            list_filters["oper_state"] = str(arguments["oper_state"])
         if list_filters:
             from eda_mcp_client.web.resource_list import filter_cr_rows, list_filter_label
             from eda_mcp_client.web.tool_results import rows_from_tool_result
@@ -2080,8 +2084,10 @@ async def run_chat(
             return resp
 
   # Fast intent router → prefetch, disambiguate, guidance, or agent
-    intent = route_query(last_user, user_messages) if not config.is_full_agent else None
-    prefetch_calls: list[dict[str, Any]] = list(intent.tool_calls) if intent else []
+    intent = route_query(last_user, user_messages)
+    prefetch_calls: list[dict[str, Any]] = (
+        list(intent.tool_calls) if intent and intent.branch == "prefetch" else []
+    )
     if intent and intent.branch == "guidance" and not prefetch_calls:
         reply = f"**Why:** {intent.reasoning}"
         return {
@@ -2095,7 +2101,7 @@ async def run_chat(
             "eql_suggestions": intent.eql_suggestions,
             "model": config.model,
         }
-    if not config.is_full_agent and not prefetch_calls:
+    if not prefetch_calls:
         prefetch_calls = resolve_prefetch_calls(last_user, user_messages)
     if not prefetch_calls:
         vnet_prefetch = plan_vnet_template_prefetch(last_user)
