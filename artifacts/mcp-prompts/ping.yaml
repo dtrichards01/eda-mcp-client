@@ -41,17 +41,4 @@ spec:
     - type: text
       text:
         template: |
-          You are a network automation assistant. Run the **OAM Ping** diagnostic
-          workflow on Nokia EDA using the `start_workflow` tool (dry-run first).
-
-          Workflow key: `ping` — resolve the cluster WorkflowDefinition
-          name via list_eda_resources(resource_type=workflowdefinition).
-
-          Map user inputs to the workflow input CR:
-          - metadata.namespace = {{namespace}}
-          - metadata.name = {{name}} (generate if empty)
-          - Node: {{node}}\n  - Destination: {{destination}}\n  - Count: {{count}}\n  - Timeout: {{timeout}}s\n
-          Steps:
-          1. Call start_workflow with dry_run=true and complete arguments.
-          2. Summarize the dry-run transaction; ask user to confirm.
-          3. Call start_workflow with dry_run=false after confirmation.
+          Diagnostic workflow **ping** — discovery only. Execute via Prompts tab or chat using `start_workflow` (dry-run first).

@@ -4,7 +4,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from eda_mcp_client.web.workflow_form_builder import DIAGNOSTIC_PROMPT_NAMES
+from eda_mcp_client.web.workflow_form_builder import (
+    DIAGNOSTIC_PROMPT_NAMES,
+    form_values_to_workflow_args,
+    is_diagnostic_prompt,
+)
 
 RUN_PROMPT_RE = re.compile(
     r"\b(?:run|render|execute|use)\s*(?:the\s+)?(?:mcp\s+)?(?:prompt\s+)?"
@@ -23,6 +27,12 @@ def normalize_run_query(query: str) -> str:
     return q
 
 
+DEPLOY_PROMPT_NAMES = (
+    "create-fabric",
+    "deploy-fabric",
+    "rotate-node-certificate",
+)
+
 PROMPT_NAMES = (
     "create-fabric",
     "deploy-fabric",
@@ -32,6 +42,22 @@ PROMPT_NAMES = (
 
 MCP_PROMPT_NAMES = frozenset(PROMPT_NAMES)
 
+
+
+
+def _diagnostic_start_workflow_call(prompt_name: str, query: str) -> list[dict[str, Any]]:
+    from eda_mcp_client.web.workflow_prompt_catalog import plan_diagnostic_workflow_prefetch
+
+    calls = plan_diagnostic_workflow_prefetch(query)
+    if calls:
+        return calls
+    args = form_values_to_workflow_args(prompt_name, _parse_prompt_arguments(query))
+    return [{
+        "id": f"auto-start-wf-{prompt_name}",
+        "name": "start_workflow",
+        "arguments": {"name": prompt_name, "arguments": args, "dry_run": True},
+        "_reason": f"Start diagnostic workflow {prompt_name} (dry-run)",
+    }]
 
 def _parse_prompt_arguments(query: str) -> dict[str, str]:
     args: dict[str, str] = {}
@@ -84,6 +110,8 @@ def plan_prompt_prefetch(query: str) -> list[dict[str, Any]] | None:
     )
     if m:
         name = m.group(1)
+        if is_diagnostic_prompt(name):
+            return _diagnostic_start_workflow_call(name, query)
         return [{
             "id": f"auto-prompt-{name}",
             "name": "run_eda_prompt",
@@ -118,7 +146,9 @@ def plan_prompt_prefetch(query: str) -> list[dict[str, Any]] | None:
             diag = plan_diagnostic_workflow_prefetch(query)
             if diag:
                 return diag
-            tool = "run_eda_prompt" if name in MCP_PROMPT_NAMES else "start_workflow"
+            if is_diagnostic_prompt(name):
+                return _diagnostic_start_workflow_call(name, query)
+            tool = "run_eda_prompt" if name in DEPLOY_PROMPT_NAMES else "start_workflow"
             return [{
                 "id": f"auto-run-{name}",
                 "name": tool,
@@ -127,6 +157,8 @@ def plan_prompt_prefetch(query: str) -> list[dict[str, Any]] | None:
 
     for pname in PROMPT_NAMES:
         if re.search(rf"\b(?:run|render|execute|use)\s*{re.escape(pname)}\b", ql):
+            if is_diagnostic_prompt(pname):
+                return _diagnostic_start_workflow_call(pname, query)
             return [{
                 "id": f"auto-prompt-{pname}",
                 "name": "run_eda_prompt",
@@ -135,6 +167,8 @@ def plan_prompt_prefetch(query: str) -> list[dict[str, Any]] | None:
         if pname.replace("-", " ") in ql and any(
             w in ql for w in ("run", "render", "execute", "use", "prompt")
         ):
+            if is_diagnostic_prompt(pname):
+                return _diagnostic_start_workflow_call(pname, query)
             return [{
                 "id": f"auto-prompt-{pname}",
                 "name": "run_eda_prompt",

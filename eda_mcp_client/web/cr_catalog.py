@@ -197,7 +197,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="core_eda_nokia_com",
         version="v1",
         kind="toponode",
-        aliases=('toponode', 'topo node', 'topo-node', 'toponodes', 'node', 'nodes', 'network element'),
+        aliases=('toponode', 'topo node', 'topo-node', 'toponodes', 'topnodes', 'node', 'nodes', 'network element', 'network elements'),
     ),
     CRDefinition(
         key="workflowdefinition",
@@ -1381,7 +1381,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="services_eda_nokia_com",
         version="v1",
         kind="dhcprelay",
-        aliases=('dhcp relay', 'dhcp relays', 'dhcprelay'),
+        aliases=('dhcp relay', 'dhcp relays', 'dhcprelay', 'dhcp'),
     ),
     CRDefinition(
         key="discovery",
@@ -1453,7 +1453,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="qos_eda_nokia_com",
         version="v2",
         kind="egresspolicy",
-        aliases=('egress policy', 'egress policys', 'egresspolicy'),
+        aliases=('egress policy', 'egress policies', 'egress policys', 'egresspolicy', 'qos egress', 'egress qos'),
     ),
     CRDefinition(
         key="engineconfig",
@@ -1557,7 +1557,7 @@ CR_CATALOG: tuple[CRDefinition, ...] = (
         group="qos_eda_nokia_com",
         version="v2",
         kind="ingresspolicy",
-        aliases=('ingress policy', 'ingress policys', 'ingresspolicy'),
+        aliases=('ingress policy', 'ingress policies', 'ingress policys', 'ingresspolicy', 'qos ingress', 'ingress qos'),
     ),
     CRDefinition(
         key="installsrlfrontpanel",
@@ -2127,6 +2127,17 @@ def match_topolink_list_query(query: str) -> CRDefinition | None:
     return None
 
 
+
+_QOS_LIST_RE = re.compile(r"\b(?:show|list)\s+(?:all\s+)?qos\b", re.I)
+
+
+def _match_qos_list_query(query: str) -> CRDefinition | None:
+    """Bare show qos -> ingress policies."""
+    if not query or not _QOS_LIST_RE.search(query):
+        return None
+    return CR_BY_KEY.get("ingresspolicy")
+
+
 def match_cr_from_query(query: str) -> CRDefinition | None:
     """Pick the best CR type for a natural-language list/show query."""
     if not query or not _is_list_query(query):
@@ -2134,6 +2145,9 @@ def match_cr_from_query(query: str) -> CRDefinition | None:
     direct = match_topolink_list_query(query)
     if direct:
         return direct
+    qos = _match_qos_list_query(query)
+    if qos:
+        return qos
     q = query.lower()
     if "workflow" in q and "definition" not in q and not any(x in q for x in ("instance", "instances")):
         return None

@@ -1,7 +1,7 @@
-# EDA MCPPromptTemplate ??? diagnostic workflows
+# EDA MCPPromptTemplate → diagnostic workflows
 
 These CRs register **real MCP prompts** on the EDA MCP server (`prompts/list`, `prompts/get`).
-The eda-mcp-client Prompts tab lists them from the cluster ??? not from a local Python catalog.
+The eda-mcp-client Prompts tab lists them from the cluster → not from a local Python catalog.
 
 | File | Workflow kind | MCP prompt name |
 |------|---------------|-----------------|
@@ -16,7 +16,7 @@ The eda-mcp-client Prompts tab lists them from the cluster ??? not from a local 
 
 ## Apply on cluster
 
-### Option A ??? EDA transaction (recommended)
+### Option A → EDA transaction (recommended)
 
 ```bash
 cd ~/Projects/eda-mcp-client
@@ -30,7 +30,7 @@ Use the Transactions tab or MCP `trans-post-transaction` with `dryRun: true`, th
 
 Each CR body is a single `MCPPromptTemplate` in namespace `eda-system`.
 
-### Option B ??? kubectl (if CRD installed)
+### Option B → kubectl (if CRD installed)
 
 ```bash
 kubectl apply -k artifacts/mcp-prompts/
@@ -42,11 +42,11 @@ kubectl apply -k artifacts/mcp-prompts/
 uv run eda-mcp call-tool list_eda_prompts   # or curl MCP prompts/list
 ```
 
-Refresh the Prompts tab ??? diagnostic prompts appear alongside create-fabric, deploy-fabric, etc.
+Refresh the Prompts tab → diagnostic prompts appear alongside create-fabric, deploy-fabric, etc.
 
 ## Client behaviour
 
-- **Diagnostic prompts** (`islping`, `edgeping`, `ping`, ???): form built from workflow input CR schema; **Run prompt** calls `start_workflow` with full metadata+spec fields.
-- **Other MCP prompts** (deploy-fabric, ???): **Run prompt** calls `run_eda_prompt` ??? agent renders template.
+- **Diagnostic prompts** (`islping`, `edgeping`, `ping`, →): form built from workflow input CR schema; **Run prompt** calls `start_workflow` with full metadata+spec fields.
+- **Other MCP prompts** (deploy-fabric, etc.): **Run prompt** calls `run_eda_prompt` → agent renders template.
 
 See `eda_mcp_client/web/workflow_form_builder.py` for field definitions (islPing addressFamily, ISL dropdown, etc.).

@@ -239,3 +239,35 @@ def test_bgp_state_followup_from_context() -> None:
     assert names == ["query_eda_view", "query_eda_view"]
     views = [c["arguments"]["view"] for c in plan.tool_calls]
     assert "bgp_peer_session_state" in views
+
+def test_show_interfaces_same_as_show_all_interfaces():
+    from eda_mcp_client.web.query_resolver import _list_resource_args
+
+    plain = plan_list_query("show interfaces")
+    all_q = plan_list_query("show all interfaces")
+    assert plain and plain.tool_calls
+    assert all_q and all_q.tool_calls
+    assert plain.tool_calls[0]["arguments"].get("show_all") is True
+    assert all_q.tool_calls[0]["arguments"].get("show_all") is True
+    assert _list_resource_args("show interfaces", "interface").get("show_all") is True
+
+
+def test_show_topnodes_routes_to_list_not_detail():
+    from eda_mcp_client.web.tool_router import auto_tool_calls_for_query
+
+    assert plan_detail_query("show topnodes") is None
+    call = _list_call("show topnodes")
+    assert call["arguments"]["resource_type"] == "toponode"
+    auto = auto_tool_calls_for_query("show topnodes")
+    assert auto[0]["name"] == "list_eda_resources"
+
+
+def test_show_qos_routes_to_ingress_policy():
+    call = _list_call("show qos")
+    assert call["arguments"]["resource_type"] == "ingresspolicy"
+
+
+def test_show_dhcp_routes_to_dhcprelay():
+    call = _list_call("show dhcp")
+    assert call["arguments"]["resource_type"] == "dhcprelay"
+

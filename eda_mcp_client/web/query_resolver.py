@@ -241,7 +241,7 @@ def _list_resource_args(query: str, cr_key: str) -> dict[str, Any]:
         args["name"] = filters.name
     if filters.fabric:
         args["fabric"] = filters.fabric
-    if _is_list_all_query(query):
+    if _is_list_all_query(query) or (not filters.name and _is_list_query(query)):
         args["show_all"] = True
     return args
 
@@ -293,6 +293,8 @@ def _list_query_targets_type(query: str, cr: "CRDefinition") -> bool:
     remainder = _strip_list_all_prefix(_list_remainder(query) or "")
     if not remainder:
         return False
+    if _is_cr_type_name(remainder):
+        return True
     alias_set = {a.lower() for a in cr.aliases + (cr.key, cr.kind, cr.label.lower())}
     if remainder in alias_set:
         return True
@@ -303,18 +305,44 @@ def _list_query_targets_type(query: str, cr: "CRDefinition") -> bool:
             return True
     return False
 
+
+
+def _cr_type_aliases() -> set[str]:
+    """All catalog alias tokens (incl. simple plurals) for type-vs-instance checks."""
+    out: set[str] = set()
+    for cr in CR_CATALOG:
+        for a in cr.aliases + (cr.key, cr.kind, cr.label.lower()):
+            tok = a.lower().strip()
+            if not tok:
+                continue
+            out.add(tok)
+            if not tok.endswith("s"):
+                out.add(tok + "s")
+            if tok.endswith("y") and len(tok) > 2:
+                out.add(tok[:-1] + "ies")
+    return out
+
+
+_CR_TYPE_ALIASES: set[str] | None = None
+
+
+def _cr_type_alias_set() -> set[str]:
+    global _CR_TYPE_ALIASES
+    if _CR_TYPE_ALIASES is None:
+        _CR_TYPE_ALIASES = _cr_type_aliases()
+    return _CR_TYPE_ALIASES
+
 def _is_cr_type_name(name: str) -> bool:
     """True when token is a resource-type alias, not an instance name."""
     n = (name or "").strip().lower()
     if not n:
         return False
-    for cr in CR_CATALOG:
-        tokens = {cr.key.lower(), cr.kind.lower(), cr.label.lower()}
-        tokens.update(a.lower() for a in cr.aliases)
-        if n in tokens:
-            return True
-        if n.endswith("s") and n[:-1] in tokens:
-            return True
+    if n in _cr_type_alias_set():
+        return True
+    if n.endswith("s") and n[:-1] in _cr_type_alias_set():
+        return True
+    if n.endswith("ies") and (n[:-3] + "y") in _cr_type_alias_set():
+        return True
     return False
 
 

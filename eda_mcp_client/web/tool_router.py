@@ -207,9 +207,20 @@ def auto_tool_calls_for_query(query: str) -> list[dict[str, Any]]:
     if is_workflow_runs_query(query):
         limit = 50
         return [{"id": "auto-workflow-runs", "name": "list_eda_workflow_runs", "arguments": {"limit": limit}}]
-    if _is_list_all_query(query):
+    from eda_mcp_client.web.cr_catalog import _is_list_query
+    from eda_mcp_client.web.query_resolver import (
+        _list_remainder,
+        _looks_like_instance_name,
+        _strip_list_all_prefix,
+    )
+
+    if _is_list_query(query):
         plan = plan_list_query(query)
         if plan and plan.tool_calls:
+            remainder = _strip_list_all_prefix(_list_remainder(query) or "").strip()
+            detail = plan_detail_query(query)
+            if detail and detail.tool_calls and remainder and _looks_like_instance_name(remainder):
+                return detail.tool_calls
             return plan.tool_calls
     detail = plan_detail_query(query)
     if detail and detail.tool_calls:
