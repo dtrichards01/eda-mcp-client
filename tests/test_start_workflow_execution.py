@@ -80,3 +80,13 @@ def test_workflow_input_from_cr():
     cr = {"spec": {"input": {"islSelectors": ["fabric = pod-1"]}}}
     assert workflow_input_from_cr(cr)["islSelectors"] == ["fabric = pod-1"]
 
+
+
+def test_first_display_from_tool_result_empty_tables():
+    from eda_mcp_client.web.chat import _first_display_from_tool_result
+
+    result = {"reply": "Workflow **fabrics-islping** started.", "formatted_tables": []}
+    display = _first_display_from_tool_result(result)
+    assert display is not None
+    assert display["type"] == "text"
+    assert "fabrics-islping" in display["markdown"]

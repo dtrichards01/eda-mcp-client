@@ -269,6 +269,22 @@ def build_system_prompt(mcp_tools: list[dict[str, Any]], user_query: str = "") -
     return SYSTEM_PROMPT_BASE + f"\n\nMCP tools ({len(mcp_tools)}):\n" + tool_section + hint_section
 
 
+
+def _first_display_from_tool_result(result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Pick formatted_tables[0] or build text display from reply (diagnostic workflows have no txn table)."""
+    if not isinstance(result, dict):
+        return None
+    tables = result.get("formatted_tables")
+    if isinstance(tables, list) and tables:
+        first = tables[0]
+        if isinstance(first, dict):
+            return first
+    reply = str(result.get("reply") or "").strip()
+    if reply:
+        summary = reply.split(chr(10))[0].replace("*", "").strip()[:120]
+        return {"type": "text", "title": "Workflow", "summary": summary, "markdown": reply}
+    return None
+
 def compress_tool_result(name: str, result: Any) -> Any:
     """Shrink large tool output so the model can interpret and decide next steps."""
     if isinstance(result, dict) and result.get("isError"):
@@ -1244,7 +1260,7 @@ async def execute_tool(
             return await execute_tool(c, tool_name, tool_args, verify_ssl=verify_ssl)
 
         result = await try_vnet_template_from_args(_exec, client, arguments)
-        return {"structuredContent": result, "display": result.get("formatted_tables", [None])[0]}
+        return {"structuredContent": result, "display": _first_display_from_tool_result(result)}
 
     if name in ("start_workflow", "run_eda_workflow_definition"):
         if client is None:
@@ -1636,7 +1652,7 @@ async def _run_workflow_definition_tool(
     result = await try_start_workflow(_exec, client, dname, dargs, dry_run=bool(dry_run))
     if not result:
         raise RuntimeError(f"Could not start workflow {dname}")
-    return {"structuredContent": result, "display": result.get("formatted_tables", [None])[0]}
+    return {"structuredContent": result, "display": _first_display_from_tool_result(result)}
 
 
 

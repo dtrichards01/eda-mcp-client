@@ -314,10 +314,19 @@ async def try_start_workflow(
         )
 
     tx_display = await _transaction_detail_display(client, outcome.get("transaction_id"))
-    formatted = [tx_display] if tx_display else []
     reply = outcome["summary"]
     if tx_display and tx_display.get("summary"):
         reply += f"\n\n**Transaction detail:** {tx_display['summary']}"
+    summary_line = reply.split("\n")[0].replace("*", "").strip()[:120]
+    text_display = {
+        "type": "text",
+        "title": f"Workflow {outcome.get('workflow_definition', name)}",
+        "summary": summary_line,
+        "markdown": reply,
+    }
+    formatted = [text_display]
+    if tx_display:
+        formatted.insert(0, tx_display)
     payload: dict[str, Any] = {
         "reply": reply,
         "reply_raw": "",
