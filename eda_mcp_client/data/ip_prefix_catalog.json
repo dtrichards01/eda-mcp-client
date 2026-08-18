@@ -630,6 +630,76 @@
       "cli_only": false,
       "note_only": false,
       "view_key": null
+    },
+    {
+      "id": "srl-ldp-bindings",
+      "title": "SRL \u00b7 LDP ipv4 bindings",
+      "description": "Parent ipv4.bindings \u2014 all nested LDP binding metrics.",
+      "platform": "srl",
+      "group": "mpls",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings",
+      "updated_at": "2026-08-18T10:25:11Z",
+      "counter_only": false,
+      "cli_only": false,
+      "note_only": false,
+      "view_key": null
+    },
+    {
+      "id": "srl-ldp-received-fec",
+      "title": "SRL \u00b7 LDP received-prefix-fec",
+      "description": "Received FEC bindings (label, used-in-forwarding, ingress-lsr-fec).",
+      "platform": "srl",
+      "group": "mpls",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-prefix-fec",
+      "view_key": "srl_ldp_received_prefix_fec",
+      "updated_at": "2026-08-18T10:25:11Z",
+      "counter_only": false,
+      "cli_only": false,
+      "note_only": false
+    },
+    {
+      "id": "srl-ldp-advertised-fec",
+      "title": "SRL \u00b7 LDP advertised-prefix-fec",
+      "description": "Advertised FEC bindings.",
+      "platform": "srl",
+      "group": "mpls",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.advertised-prefix-fec",
+      "view_key": "srl_ldp_advertised_prefix_fec",
+      "updated_at": "2026-08-18T10:25:11Z",
+      "counter_only": false,
+      "cli_only": false,
+      "note_only": false
+    },
+    {
+      "id": "srl-ldp-received-address",
+      "title": "SRL \u00b7 LDP received-address",
+      "description": "Received address bindings.",
+      "platform": "srl",
+      "group": "mpls",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-address",
+      "view_key": "srl_ldp_received_address",
+      "updated_at": "2026-08-18T10:25:11Z",
+      "counter_only": false,
+      "cli_only": false,
+      "note_only": false
+    },
+    {
+      "id": "srl-ldp-next-hop",
+      "title": "SRL \u00b7 LDP FEC next-hop",
+      "description": "Nested next-hop under received-prefix-fec.",
+      "platform": "srl",
+      "group": "mpls",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-prefix-fec.next-hop",
+      "view_key": "srl_ldp_next_hop",
+      "updated_at": "2026-08-18T10:25:11Z",
+      "counter_only": false,
+      "cli_only": false,
+      "note_only": false
     }
   ]
 }

@@ -18,13 +18,17 @@ class CRDefinition:
     aliases: tuple[str, ...]
     list_verbs: tuple[str, ...] = ("list", "show", "all", "table", "every", "display", "get")
 
-    def list_args(self, name: str = "all") -> dict[str, str]:
-        return {
+    def list_args(self, name: str = "all", *, namespace: str | None = None) -> dict[str, str]:
+        args = {
             "group": self.group,
             "version": self.version,
             "kind": self.kind,
             "name": name,
         }
+        ns = (namespace or "").strip()
+        if ns:
+            args["namespace"] = ns
+        return args
 
     def eql_all(self) -> str:
         return f".namespace.resources.cr.{self.group}.{self.version}.{self.kind}"
@@ -2175,6 +2179,10 @@ def match_cr_from_query(query: str) -> CRDefinition | None:
                 continue
             if a in ("interface", "interfaces") and any(
                 x in q for x in ("breakout", "default", "ospf", "bgp", "system", "irb", "edge", "mpls", "ldp", "routed", "bridge")
+            ):
+                continue
+            if a in ("alarm", "alarms") and not any(
+                x in q for x in ("definition", "policy", "overlay", "analyze")
             ):
                 continue
             if a in ("router", "routers") and any(x in q for x in ("default", "bgp", "ospf")):

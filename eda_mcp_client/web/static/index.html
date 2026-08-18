@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Acme.Com</title>
-  <link rel="stylesheet" href="/static/style.css?v=46" />
+  <link rel="stylesheet" href="/static/style.css?v=47" />
 </head>
 <body>
   <header class="topbar">
@@ -445,7 +445,7 @@
             <h2>Diagnostic workflows</h2>
             <button id="refresh-workflows" class="btn secondary">Refresh</button>
           </div>
-          <p class="muted pane-hint">Run via <code>start_workflow</code> (dry-run default). Discovery templates live on cluster as <code>MCPPromptTemplate</code> CRs.</p>
+          <p class="muted pane-hint">Run diagnostic workflows via <code>start_workflow</code> (applies immediately). Discovery templates live on cluster as <code>MCPPromptTemplate</code> CRs.</p>
           <ul id="workflow-list" class="item-list"></ul>
         </div>
         <div class="detail-pane">
@@ -460,8 +460,8 @@
             </details>
           </div>
           <div class="prompt-actions">
-            <button id="run-workflow" class="btn primary" disabled>Run workflow (dry-run)</button>
-            <button id="confirm-workflow" class="btn secondary" disabled>Apply workflow</button>
+            <button id="run-workflow" class="btn primary" disabled>Run workflow</button>
+            <button id="retrieve-workflow-results" class="btn secondary" disabled>Get diagnostic results</button>
           </div>
         </div>
       </div>
@@ -496,11 +496,13 @@
       </div>
     </section>
 
+    <div id="layout-output-resizer" class="layout-resizer" title="Drag to resize output panel"></div>
     <aside class="output">
       <div class="pane-header">
         <h2>Output</h2>
         <div class="output-actions">
           <button id="toggle-raw-output" class="btn secondary hidden">Show JSON</button>
+          <button id="toggle-output-panel" class="btn secondary" title="Show/hide output panel">Output</button>
           <button id="clear-output" class="btn secondary">Clear</button>
         </div>
       </div>
@@ -509,7 +511,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=126"></script>
+  <script src="/static/app.js?v=129"></script>
 
   <div id="login-modal" class="login-modal hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">

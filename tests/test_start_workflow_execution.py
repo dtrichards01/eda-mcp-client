@@ -90,3 +90,35 @@ def test_first_display_from_tool_result_empty_tables():
     assert display is not None
     assert display["type"] == "text"
     assert "fabrics-islping" in display["markdown"]
+
+
+def test_format_start_workflow_executor_payload():
+    from eda_mcp_client.web.formatters import format_tool_display
+
+    payload = {
+        "ok": True,
+        "executor": True,
+        "reply": "Workflow **ping** started.",
+        "formatted_tables": [
+            {"type": "text", "title": "Workflow ping", "summary": "Started", "markdown": "Workflow **ping** started."},
+            {"type": "table", "title": "Diagnostic Results", "headers": ["Node"], "rows": [["leaf-1"]], "markdown": "| Node |\n| --- |\n| leaf-1 |"},
+        ],
+    }
+    disp = format_tool_display("start_workflow", payload)
+    assert disp["type"] == "text"
+    assert "ping" in disp["markdown"]
+
+
+def test_list_eda_toponodes_uses_cr_list_cards():
+    from eda_mcp_client.web.formatters import format_tool_display
+
+    rows = [{
+        "kind": "TopoNode",
+        "name": "leaf-1",
+        "metadata": {"namespace": "eda", "name": "leaf-1"},
+        "status": {"sync-state": "Synced"},
+    }]
+    result = {"structuredContent": {"data": rows}}
+    disp = format_tool_display("list_eda_toponodes", result)
+    assert disp["type"] == "cr_list_cards"
+    assert disp["cards"][0]["name"] == "leaf-1"

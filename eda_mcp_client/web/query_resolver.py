@@ -1338,6 +1338,13 @@ def resolve_prefetch_calls(query: str, prior_messages: list[dict] | None) -> lis
     prompt_calls = plan_prompt_prefetch(query)
     if prompt_calls:
         return prompt_calls
+    # Core show/list (interfaces, nodes, links) must win over contextual node scoping
+    # from a prior list (e.g. show interfaces after show defaultbgppeer).
+    list_plan = plan_list_query(query)
+    if list_plan and list_plan.tool_calls:
+        calls = _prefetch_plan_to_calls(list_plan, query)
+        if calls:
+            return calls
     for planner in (
         lambda: plan_service_detail(query, prior_messages),
         lambda: plan_service_operational_followup(query, prior_messages),

@@ -412,6 +412,12 @@ def parse_query_filters(query: str) -> QueryFilters:
         if parsed_node:
             node = parsed_node
 
+    if node:
+        from eda_mcp_client.web.query_resolver import _is_cr_type_name
+
+        if _is_cr_type_name(node):
+            node = None
+
     fabric: str | None = None
     if _is_topolink_query(q):
         fabric = _parse_fabric_scope(q)

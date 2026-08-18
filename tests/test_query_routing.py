@@ -287,3 +287,33 @@ def test_show_dhcp_routes_to_dhcprelay():
     call = _list_call("show dhcp")
     assert call["arguments"]["resource_type"] == "dhcprelay"
 
+
+
+def test_show_nodes_and_links_use_list_eda_resources_cards_path():
+    from eda_mcp_client.web.formatters import format_tool_display
+
+    node_rows = [{
+        "kind": "TopoNode",
+        "name": "leaf-1",
+        "metadata": {"namespace": "eda", "name": "leaf-1"},
+        "status": {"sync-state": "Synced", "oper-state": "up"},
+    }]
+    link_rows = [{
+        "kind": "TopoLink",
+        "name": "link-a",
+        "metadata": {"namespace": "eda", "name": "link-a"},
+        "spec": {"localNode": "leaf-1", "remoteNode": "leaf-2"},
+        "status": {"link-state": "up"},
+    }]
+    for resource_type, rows in (("toponode", node_rows), ("topolink", link_rows)):
+        plan = plan_list_query(f"show {resource_type}s")
+        assert plan.tool_calls[0]["arguments"]["resource_type"] == resource_type
+        result = {
+            "structuredContent": {"data": rows},
+            "kind": rows[0]["kind"],
+            "resource_type": resource_type,
+            "max_display": 50,
+        }
+        disp = format_tool_display("list_eda_resources", result)
+        assert disp["type"] == "cr_list_cards", resource_type
+        assert disp["cards"][0]["name"] == rows[0]["name"]

@@ -43,6 +43,8 @@ def _row_nodes(row: dict[str, Any]) -> list[str]:
     for val in (
         spec.get("node"),
         spec.get("nodeEndpoint"),
+        spec.get("localNode"),
+        spec.get("remoteNode"),
         status.get("node"),
         row.get(".namespace.node.name"),
         row.get(".node.name"),
@@ -297,6 +299,25 @@ def _is_redundant_toponode_chip(chip: dict[str, Any]) -> bool:
         return True
     return False
 
+
+
+def _link_state(row: dict[str, Any]) -> str:
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    for key in ("link-state", "linkState", "link_state", "oper-state", "operState"):
+        val = status.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    for key in ("status.link-state", "status.linkState", "status.oper-state"):
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _is_topolink_row(row: dict[str, Any], kind_label: str, cr_key: str | None) -> bool:
+    kind = str(row.get("kind") or kind_label or "").lower().replace(" ", "")
+    return cr_key == "topolink" or kind == "topolink"
+
 def _is_toponode_row(row: dict[str, Any], kind_label: str, cr_key: str | None) -> bool:
     kind = str(row.get("kind") or kind_label or "").lower().replace(" ", "")
     return cr_key == "toponode" or kind == "toponode"
@@ -337,6 +358,7 @@ def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
     resolved = resolve_cr(kind_label) or resolve_cr((row.get("kind") or kind_label))
     cr_key = resolved.key if resolved else None
     is_node = _is_toponode_row(row, kind_label, cr_key)
+    is_topolink = _is_topolink_row(row, kind_label, cr_key)
     is_interface = _is_interface_row(row, kind_label, cr_key)
     health = health_badge(row)
     chips = status_chips(row, limit=6)
@@ -351,6 +373,22 @@ def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
             chips.insert(0, {"label": "oper-state", "value": iface_oper, "tone": oper_tone})
     sync = sync_state(row)
     sync_accent = "neutral"
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    if is_topolink:
+        link_state = _link_state(row)
+        if link_state:
+            tone = "ok" if "up" in link_state.lower() else ("bad" if any(t in link_state.lower() for t in ("down", "fail", "error")) else "warn")
+            health = {
+                "level": "healthy" if tone == "ok" else ("unhealthy" if tone == "bad" else "degraded"),
+                "label": link_state,
+            }
+            if not any(str(c.get("label", "")).lower().startswith("link") for c in chips):
+                chips.insert(0, {"label": "link-state", "value": link_state, "tone": tone})
+        for label, key in (("local", "localNode"), ("remote", "remoteNode")):
+            val = spec.get(key)
+            if val is not None and str(val).strip() and len(chips) < 8:
+                if not any(str(c.get("label", "")).lower() == label for c in chips):
+                    chips.insert(0 if label == "local" else 1, {"label": label, "value": str(val)[:80], "tone": "neutral"})
     if is_node:
         chips = [c for c in chips if not _is_redundant_toponode_chip(c)]
         sync_val = _toponode_display_state(row)
@@ -363,7 +401,6 @@ def _card_from_cr(row: dict[str, Any], kind_label: str) -> dict[str, Any]:
     if oper and oper != "—" and not any(c.get("label", "").lower().startswith("oper") for c in chips):
         oper_tone = "ok" if "up" in oper.lower() else ("bad" if any(t in oper.lower() for t in ("down", "fail", "error")) else "neutral")
         chips.insert(1 if is_node else 0, {"label": "oper-state", "value": oper, "tone": oper_tone})
-    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
     for key in ("node", "peerAddress", "router", "type", "description"):
         val = spec.get(key)
         if val is not None and str(val).strip() and len(chips) < 8:

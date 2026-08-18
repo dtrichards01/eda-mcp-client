@@ -1170,6 +1170,7 @@ async def try_apply_workflow_confirm(
 
     prompt = str(pending.get("prompt") or "")
     has_tx = isinstance(pending.get("tx_args"), dict)
+    has_wf_cr = isinstance(pending.get("workflow_cr"), dict)
     if prompt == "vnet-template" and not has_tx:
         return await build_failure_chat_response(
             client,

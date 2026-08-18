@@ -13,6 +13,7 @@ from eda_mcp_client.web.workflow_cr import (
     diagnostic_run_tool,
     start_diagnostic_workflow,
 )
+from eda_mcp_client.web.workflow_results import poll_workflow_execution_results
 from eda_mcp_client.web.workflow_executor import (
     ExecuteFn,
     _err,
@@ -210,10 +211,12 @@ async def start_workflow(
             'ok': True,
             'dry_run': False,
             'workflow_definition': resolved_name,
+            'workflow_key': wf_key,
             'workflow_cr': workflow_cr,
             'input_cr': workflow_cr,
             'summary': summary,
             'trace': trace,
+            'run_outcome': outcome,
             'workflow_create_tool': CREATE_WORKFLOW_MCP_TOOL,
         }
 
@@ -317,6 +320,16 @@ async def try_start_workflow(
     reply = outcome["summary"]
     if tx_display and tx_display.get("summary"):
         reply += f"\n\n**Transaction detail:** {tx_display['summary']}"
+
+    exec_displays: list[dict[str, Any]] = []
+    if not outcome.get("dry_run"):
+        polled = await poll_workflow_execution_results(execute, client, outcome=outcome)
+        trace.extend(polled.get("trace") or [])
+        exec_displays = list(polled.get("displays") or [])
+        note = str(polled.get("summary_note") or "").strip()
+        if note:
+            reply += f"\n\n**Execution:** {note}"
+
     summary_line = reply.split("\n")[0].replace("*", "").strip()[:120]
     text_display = {
         "type": "text",
@@ -324,18 +337,49 @@ async def try_start_workflow(
         "summary": summary_line,
         "markdown": reply,
     }
-    formatted = [text_display]
+    formatted: list[dict[str, Any]] = [text_display]
     if tx_display:
         formatted.insert(0, tx_display)
+    formatted.extend(exec_displays)
+
+    trace_out: list[dict[str, Any]] = [{
+        "name": tool_label,
+        "arguments": {"name": name, "dry_run": bool(outcome.get("dry_run"))},
+        "phase": "start-workflow",
+        "display": text_display,
+    }]
+    for entry in trace:
+        e = dict(entry)
+        if not e.get("display") and e.get("result") is not None:
+            from eda_mcp_client.web.formatters import format_tool_display
+            try:
+                e["display"] = format_tool_display(str(e.get("name") or ""), e.get("result"))
+            except Exception:  # noqa: BLE001
+                pass
+        trace_out.append(e)
+    for disp in exec_displays:
+        if any(t.get("display") is disp for t in trace_out):
+            continue
+        trace_out.append({"name": "workflow-result", "phase": "workflow-result", "display": disp})
+
     payload: dict[str, Any] = {
         "reply": reply,
         "reply_raw": "",
-        "tool_trace": trace,
+        "tool_trace": trace_out,
         "reasoning_trace": [{"round": 0, "content": outcome["summary"], "tools": [tool_label]}],
         "agent_steps": [{"round": 0, "phase": "start-workflow", "reasoning": outcome["summary"], "tools_planned": [tool_label]}],
         "formatted_tables": formatted,
         "transaction_detail": tx_display,
         "executor": True,
+    }
+    wf_cr = outcome.get("workflow_cr") if isinstance(outcome.get("workflow_cr"), dict) else {}
+    wf_meta = wf_cr.get("metadata") if isinstance(wf_cr.get("metadata"), dict) else {}
+    wf_spec = wf_cr.get("spec") if isinstance(wf_cr.get("spec"), dict) else {}
+    payload["workflow_run_context"] = {
+        "workflow_name": str(wf_meta.get("name") or "").strip(),
+        "workflow_key": str(outcome.get("workflow_key") or wf_spec.get("type") or "").strip(),
+        "workflow_definition": str(outcome.get("workflow_definition") or name).strip(),
+        "namespace": str(wf_meta.get("namespace") or "").strip() or None,
     }
     if outcome.get("dry_run"):
         payload["workflow_pending"] = {

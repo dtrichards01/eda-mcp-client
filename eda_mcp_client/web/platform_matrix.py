@@ -351,7 +351,7 @@ MATRIX: list[dict[str, Any]] = [
         "id": "ldp-bindings",
         "function": "LDP label bindings",
         "normal": "",
-        "srl": ".namespace.node.srl.network-instance.protocols.ldp",
+        "srl": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-prefix-fec",
         "sros": ".namespace.node.sros.state.router.ldp.bindings.active.prefixes",
         "coverage": "none",
         "prefer": PLATFORM_SROS,

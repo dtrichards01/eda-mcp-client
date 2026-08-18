@@ -1033,7 +1033,12 @@ async def execute_tool(
         res_name = str(arguments.get("name") or "")
         if not res_name:
             raise ValueError("name is required for get_eda_cr")
-        result = await client.call_tool("get-eda-resource", cr.list_args(res_name))
+        ns = str(
+            arguments.get("namespace")
+            or arguments.get("fabric_namespace")
+            or ""
+        ).strip() or None
+        result = await client.call_tool("get-eda-resource", cr.list_args(res_name, namespace=ns))
         payload = _tool_result_payload(result)
         payload["resource_type"] = cr.key
         payload["kind"] = cr.kind
@@ -1055,18 +1060,12 @@ async def execute_tool(
         return payload
 
     if name == "list_eda_toponodes":
-        if client is None:
-            raise RuntimeError("MCP client required for list_eda_toponodes")
-        result = await client.call_tool(
-            "list-eda-resources",
-            {
-                "group": "core_eda_nokia_com",
-                "version": "v1",
-                "kind": "toponode",
-                "name": "all",
-            },
+        return await execute_tool(
+            client,
+            "list_eda_resources",
+            {"resource_type": "toponode", "max_display": int(arguments.get("max_display") or 50)},
+            verify_ssl=verify_ssl,
         )
-        return _tool_result_payload(result)
 
 
 
@@ -1366,7 +1365,7 @@ async def execute_tool(
         wf = str(arguments.get("workflow") or "").strip()
         if not wf:
             raise ValueError("workflow is required for run_diagnostic_workflow")
-        dry_run = arguments.get("dry_run", True)
+        dry_run = arguments.get("dry_run", False)
         if isinstance(dry_run, str):
             dry_run = dry_run.lower() not in ("false", "0", "no")
         payload = await tool_run_diagnostic_workflow(
@@ -1376,6 +1375,27 @@ async def execute_tool(
             arguments=arguments.get("arguments") or {},
             dry_run=bool(dry_run),
         )
+        if payload.get("ok") and not dry_run:
+            from eda_mcp_client.web.workflow_results import poll_workflow_execution_results
+
+            outcome = payload.get("outcome") if isinstance(payload.get("outcome"), dict) else {}
+            outcome.setdefault("workflow_key", wf)
+            polled = await poll_workflow_execution_results(_exec, client, outcome=outcome)
+            payload["formatted_tables"] = list(polled.get("displays") or [])
+            note = str(polled.get("summary_note") or "").strip()
+            if note:
+                payload["execution_note"] = note
+        outcome = payload.get("outcome") if isinstance(payload.get("outcome"), dict) else {}
+        wf_cr = outcome.get("workflow_cr") if isinstance(outcome.get("workflow_cr"), dict) else {}
+        wf_meta = wf_cr.get("metadata") if isinstance(wf_cr.get("metadata"), dict) else {}
+        wf_spec = wf_cr.get("spec") if isinstance(wf_cr.get("spec"), dict) else {}
+        if wf_meta.get("name"):
+            payload["workflow_run_context"] = {
+                "workflow_name": str(wf_meta.get("name") or "").strip(),
+                "workflow_key": str(payload.get("workflow") or outcome.get("workflow_key") or wf_spec.get("type") or "").strip(),
+                "workflow_definition": str(payload.get("workflow_definition") or wf_spec.get("type") or "").strip(),
+                "namespace": str(wf_meta.get("namespace") or "").strip() or None,
+            }
         from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_run_display
         display = format_diagnostic_workflow_run_display(payload)
         return {"structuredContent": payload, "display": display}
@@ -1433,6 +1453,12 @@ async def execute_tool(
             if is_transaction_validation_error(exc):
                 raise ValueError(str(exc)) from exc
             raise
+
+    if name in ("get-diagnostic-results", "get-diagnostic-results-by-name"):
+        if client is None:
+            raise RuntimeError(f"MCP client required for {name}")
+        result = await client.call_tool(name, arguments)
+        return _tool_result_payload(result)
 
     if client is None:
         raise RuntimeError(f"MCP client required for tool {name}")
@@ -2198,7 +2224,7 @@ async def run_chat(
                     c, tool_name, tool_args, verify_ssl=config.verify_ssl
                 )
 
-            dry_run = wf_args.get("dry_run", True)
+            dry_run = wf_args.get("dry_run", False)
             if isinstance(dry_run, str):
                 dry_run = dry_run.lower() not in ("false", "0", "no")
             det = await try_start_workflow(_exec_tool, client, dname, dargs, dry_run=bool(dry_run))

@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, RedirectResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from eda_mcp_client.auth import load_auth_config
 from eda_mcp_client.transactions import get_transaction_detail, list_transactions
@@ -1594,6 +1594,8 @@ class ChatMessage(BaseModel):
 
 
 
+
+
 _CHAT_DEDUP_TTL = 10.0
 _chat_dedup_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _chat_inflight: dict[str, asyncio.Task] = {}
@@ -1616,11 +1618,26 @@ def _chat_request_fingerprint(body: "ChatRequest") -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
+
+def _coerce_workflow_state(value: Any) -> dict[str, Any] | None:
+    """localStorage may store workflowApplied=true (bool) — coerce for Pydantic."""
+    if value is True or value is False or value is None:
+        return None
+    if isinstance(value, dict):
+        return value
+    return None
+
+
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
     workflow_pending: dict[str, Any] | None = None
     workflow_applied: dict[str, Any] | None = None
     request_id: str | None = None
+
+    @field_validator("workflow_pending", "workflow_applied", mode="before")
+    @classmethod
+    def validate_workflow_state(cls, value: Any) -> dict[str, Any] | None:
+        return _coerce_workflow_state(value)
 
 
 
@@ -1705,6 +1722,69 @@ async def alarm_monitor_poll_once():
       return await monitor.poll_once()
 
   return await with_client(_run)
+
+
+class RetrieveWorkflowResultsRequest(BaseModel):
+    workflow_name: str | None = None
+    workflow_key: str | None = None
+    workflow_definition: str | None = None
+    namespace: str | None = None
+    max_wait_sec: float = 0.0
+
+
+@app.post("/api/workflows/retrieve-results")
+async def retrieve_workflow_results(body: RetrieveWorkflowResultsRequest) -> dict[str, Any]:
+    """Fetch or poll diagnostic workflow execution output (button in UI)."""
+    from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.workflow_results import poll_workflow_execution_results
+
+    from eda_mcp_client.web.workflow_results import _normalize_workflow_key
+
+    wf_key = (body.workflow_key or "").strip()
+    if not wf_key and body.workflow_definition:
+        wf_key = _normalize_workflow_key(body.workflow_definition)
+    outcome: dict[str, Any] = {
+        "workflow_definition": body.workflow_definition or body.workflow_key or "",
+        "workflow_key": wf_key,
+    }
+    if body.workflow_name:
+        wf_cr_meta: dict[str, Any] = {"name": body.workflow_name}
+        if body.namespace:
+            wf_cr_meta["namespace"] = body.namespace
+        outcome["workflow_cr"] = {
+            "metadata": wf_cr_meta,
+            "spec": {"type": body.workflow_definition or wf_key or ""},
+        }
+
+    async def _run(client):
+        async def _exec(c, tool_name: str, tool_args: dict[str, Any]):
+            return await execute_tool(c, tool_name, tool_args)
+
+        polled = await poll_workflow_execution_results(
+            _exec,
+            client,
+            outcome=outcome,
+            max_wait_sec=max(0.0, float(body.max_wait_sec or 0)),
+            poll_interval_sec=2.0,
+        )
+        displays = polled.get("displays") or []
+        trace = polled.get("trace") or []
+        note = str(polled.get("summary_note") or "").strip()
+        reply = "**Diagnostic results**"
+        if note:
+            reply += "\n\n" + note
+        if not displays:
+            reply += "\n\nNo execution output yet. Try again in a few seconds."
+        return {
+            "ok": bool(displays),
+            "reply": reply,
+            "formatted_tables": displays,
+            "tool_trace": trace,
+            "summary_note": note,
+        }
+
+    return await with_client(_run)
+
 
 @app.post("/api/chat")
 async def chat(body: ChatRequest) -> dict[str, Any]:

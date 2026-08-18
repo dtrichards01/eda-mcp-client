@@ -50,7 +50,7 @@ h1 { margin: 0; font-size: 1.2rem; }
 .status.loading { color: var(--muted); }
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 1040px;
+  grid-template-columns: minmax(0, 1fr) 6px var(--layout-output-width, min(42vw, 480px));
   grid-template-rows: auto minmax(0, 1fr);
   gap: 1rem;
   padding: 1rem;
@@ -176,7 +176,7 @@ textarea { font-family: ui-monospace, monospace; resize: vertical; }
 .muted { color: var(--muted); }
 .output {
   grid-row: 2;
-  grid-column: 2;
+  grid-column: 3;
   display: flex; flex-direction: column;
 }
 .output-box {
@@ -2216,4 +2216,81 @@ tr.eql-row-removed > td:first-child { box-shadow: inset 3px 0 0 #f85149; }
   padding-top: 0.65rem;
   margin-top: 0.25rem;
   z-index: 2;
+}
+
+
+.layout-resizer {
+  grid-row: 2;
+  grid-column: 2;
+  width: 6px;
+  margin: 0 -3px;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 2;
+  flex-shrink: 0;
+}
+.layout-resizer:hover,
+.layout-resizer.dragging {
+  background: rgba(61, 139, 253, 0.35);
+}
+.layout.chat-active .layout-resizer {
+  display: none;
+}
+.split-resizer {
+  width: 6px;
+  margin: 0 -3px;
+  cursor: col-resize;
+  flex-shrink: 0;
+  align-self: stretch;
+  background: transparent;
+}
+.split-resizer:hover,
+.split-resizer.dragging {
+  background: rgba(61, 139, 253, 0.35);
+}
+.split.split-resizable {
+  display: flex;
+  gap: 0;
+  align-items: stretch;
+}
+.split.split-resizable > .list-pane {
+  width: var(--split-list-width, 260px);
+  min-width: 180px;
+  max-width: 55%;
+  flex-shrink: 0;
+}
+.split.split-resizable > .detail-pane {
+  flex: 1;
+  min-width: 0;
+}
+.output.collapsed {
+  display: none !important;
+}
+.layout.output-collapsed {
+  grid-template-columns: minmax(0, 1fr) 0 0px;
+}
+#toggle-output-panel.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+@media (max-width: 1100px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr) 6px var(--layout-output-width, min(50vw, 360px));
+  }
+}
+@media (max-width: 860px) {
+  .layout:not(.chat-active) {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .layout:not(.chat-active) .panel.active {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .layout:not(.chat-active) .output {
+    grid-column: 1;
+    grid-row: 3;
+    max-height: 40vh;
+  }
+  .layout-resizer { display: none; }
 }

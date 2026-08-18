@@ -55,8 +55,8 @@ def _diagnostic_start_workflow_call(prompt_name: str, query: str) -> list[dict[s
     return [{
         "id": f"auto-start-wf-{prompt_name}",
         "name": "start_workflow",
-        "arguments": {"name": prompt_name, "arguments": args, "dry_run": True},
-        "_reason": f"Start diagnostic workflow {prompt_name} (dry-run)",
+        "arguments": {"name": prompt_name, "arguments": args, "dry_run": False},
+        "_reason": f"Run diagnostic workflow {prompt_name}",
     }]
 
 def _parse_prompt_arguments(query: str) -> dict[str, str]:

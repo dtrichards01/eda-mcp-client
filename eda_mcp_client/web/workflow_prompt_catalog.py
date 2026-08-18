@@ -202,9 +202,9 @@ def plan_diagnostic_workflow_prefetch(query: str) -> list[dict[str, Any]] | None
     if is_diagnostic_workflow_list_query(query):
         return [{
             "id": "auto-list-diagnostic-wf",
-            "name": "list_eda_prompts",
+            "name": "list_diagnostic_workflows",
             "arguments": {},
-            "_reason": "List MCP prompts registered on EDA server (MCPPromptTemplate CRs)",
+            "_reason": "List supported diagnostic workflows",
         }]
     parsed = parse_diagnostic_workflow_query(query)
     if not parsed:
@@ -215,13 +215,13 @@ def plan_diagnostic_workflow_prefetch(query: str) -> list[dict[str, Any]] | None
     return [{
         "id": f"auto-diagnostic-{wf_key}",
         "name": "start_workflow",
-        "arguments": {"name": wf_key, "arguments": args, "dry_run": True},
-        "_reason": f"Start diagnostic WorkflowDefinition {title} ({wf_key})",
+        "arguments": {"name": wf_key, "arguments": args, "dry_run": False},
+        "_reason": f"Run diagnostic workflow {title} ({wf_key})",
     }]
 
 
 def catalog_entries() -> list[dict[str, Any]]:
-    """Legacy local catalog ??? prefer workflow_wizard.diagnostic_workflow_entries from cluster."""
+    """Prompt-window / API catalog rows for supported diagnostic workflows."""
     rows: list[dict[str, Any]] = []
     for key in sorted(SUPPORTED_WORKFLOW_KEYS):
         wf = DIAGNOSTIC_WORKFLOWS.get(key)
@@ -251,17 +251,25 @@ def catalog_entries() -> list[dict[str, Any]]:
 
 
 def format_diagnostic_workflow_run_display(payload: dict[str, Any]) -> dict[str, Any]:
-    from eda_mcp_client.web.formatters import _markdown_table
+    from eda_mcp_client.web.formatters import _markdown_table, format_tool_display
+
+    if isinstance(payload, dict) and payload.get("executor") and payload.get("formatted_tables"):
+        tables = payload.get("formatted_tables") or []
+        primary = next((t for t in tables if isinstance(t, dict)), None)
+        if isinstance(primary, dict):
+            return primary
 
     wf_key = str(payload.get("workflow") or "")
     wf = get_diagnostic_workflow(wf_key)
     title = wf.title if wf else wf_key or "Workflow"
     ok = bool(payload.get("ok"))
     outcome = payload.get("outcome") if isinstance(payload.get("outcome"), dict) else {}
-    summary = str(outcome.get("summary") or payload.get("error") or ("Started" if ok else "Failed"))
+    summary = str(outcome.get("summary") or payload.get("reply") or payload.get("error") or ("Started" if ok else "Failed"))
     def_name = str(payload.get("workflow_definition") or outcome.get("workflow_definition") or "—")
     tx_id = outcome.get("transaction_id")
     input_cr = outcome.get("input_cr") if isinstance(outcome.get("input_cr"), dict) else {}
+    if not input_cr and isinstance(outcome.get("workflow_cr"), dict):
+        input_cr = outcome["workflow_cr"]
     meta = input_cr.get("metadata") if isinstance(input_cr.get("metadata"), dict) else {}
     spec = input_cr.get("spec") if isinstance(input_cr.get("spec"), dict) else {}
 
@@ -277,8 +285,30 @@ def format_diagnostic_workflow_run_display(payload: dict[str, Any]) -> dict[str,
         md += "\n\n" + _markdown_table(["Field", "Value"], rows)
     if tx_id:
         md += f"\n\nTransaction ID: **{tx_id}**"
-    if ok and payload.get("dry_run"):
-        md += "\n\n_Reply **confirm** after reviewing the dry-run, or re-run with `dry_run=false`._"
+
+    exec_tables = payload.get("formatted_tables") if isinstance(payload.get("formatted_tables"), list) else []
+    for table in exec_tables:
+        if not isinstance(table, dict) or table.get("type") == "text":
+            continue
+        if table.get("markdown"):
+            md += "\n\n" + str(table["markdown"])
+        elif table.get("type") == "table" and table.get("headers") and table.get("rows"):
+            md += "\n\n**" + str(table.get("title") or "Results") + "**\n\n"
+            md += _markdown_table(list(table["headers"]), list(table["rows"]))
+
+    run_outcome = outcome.get("run_outcome") if isinstance(outcome.get("run_outcome"), dict) else {}
+    for entry in reversed(run_outcome.get("trace") or []):
+        result = entry.get("result")
+        if not isinstance(result, dict) or entry.get("error"):
+            continue
+        tool_name = str(entry.get("name") or "")
+        if not tool_name.startswith("run-"):
+            continue
+        extra = format_tool_display(tool_name, result)
+        if extra.get("markdown"):
+            md += "\n\n**Run output**\n\n" + str(extra["markdown"])
+            break
+
     return {
         "type": "text",
         "title": f"Workflow — {title}",

@@ -683,6 +683,29 @@ def format_eql_view_display(view_key: str, result: Any, columns: list[dict[str, 
     )
 
 
+
+
+def _cr_list_display_from_rows(
+    rows: list[dict[str, Any]],
+    result: dict[str, Any] | None,
+    tool_name: str,
+) -> dict[str, Any]:
+    from eda_mcp_client.web.resource_list import format_cr_list_display
+
+    kind_hint = ""
+    if isinstance(result, dict):
+        kind_hint = str(result.get("kind") or result.get("resource_type") or "")
+    if not kind_hint and rows and rows[0].get("kind"):
+        kind_hint = str(rows[0]["kind"])
+    max_cards = int((result or {}).get("max_display") or 50)
+    return format_cr_list_display(
+        rows,
+        kind=kind_hint or tool_name,
+        title=kind_hint or tool_name,
+        max_cards=max_cards,
+        filter_label=(result or {}).get("filter_label") if isinstance(result, dict) else None,
+    )
+
 def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
     """Build UI-friendly display payload for a tool result."""
     if isinstance(result, dict) and result.get("isError"):
@@ -711,6 +734,20 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
         }
     if "get-custom-resource-schema" in name_l and isinstance(result, dict):
         return _custom_resource_schema_display(result)
+    if name_l.startswith("run-") and ("ping" in name_l or "isl" in name_l or "route" in name_l or "check" in name_l):
+        if rows:
+            return _diagnostic_result_rows(rows)
+        if isinstance(result, dict):
+            sc = result.get("structuredContent") or result
+            if isinstance(sc, dict) and sc.get("message"):
+                return {
+                    "type": "text",
+                    "title": tool_name,
+                    "summary": str(sc.get("message"))[:120],
+                    "markdown": str(sc.get("message")),
+                }
+        return _key_value(result if isinstance(result, dict) else {"result": result}, tool_name)
+
     if "diagnostic-results" in name_l:
         return _diagnostic_result_rows(rows) if rows else {
             "type": "text",
@@ -745,10 +782,11 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
         from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_list_display
         sc = result.get("structuredContent") if isinstance(result, dict) else result
         return format_diagnostic_workflow_list_display(sc if isinstance(sc, dict) else {})
-    if "run_diagnostic_workflow" in name_l:
+    if "run_diagnostic_workflow" in name_l or "start_workflow" in name_l or "run_eda_workflow_definition" in name_l:
         from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_run_display
         sc = result.get("structuredContent") if isinstance(result, dict) else result
-        return format_diagnostic_workflow_run_display(sc if isinstance(sc, dict) else {})
+        payload = sc if isinstance(sc, dict) else (result if isinstance(result, dict) else {})
+        return format_diagnostic_workflow_run_display(payload)
 
     if "run_eda_prompt" in name_l:
         from eda_mcp_client.web.prompt_tools import format_prompt_run_display
@@ -768,6 +806,12 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
     if "get_eda_cr" in name_l or "get-eda-resource" in name_l:
         cr = _extract_single_cr(result)
         if cr:
+            kind_l = str(cr.get("kind") or "").replace(" ", "").lower()
+            if kind_l == "workflow":
+                from eda_mcp_client.web.workflow_runs import format_workflow_cr_output_display
+                wf_out = format_workflow_cr_output_display(cr)
+                if wf_out:
+                    return wf_out
             enriched = result.get("_enriched_markdown") if isinstance(result, dict) else None
             if enriched:
                 kind = str(result.get("kind") or cr.get("kind") or "")
@@ -841,24 +885,27 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
         kind_l = ""
         if rows and rows[0].get("kind"):
             kind_l = str(rows[0]["kind"]).replace(" ", "").lower()
-        if "list_eda_resources" in name_l or "list-eda-resources" in name_l:
-            from eda_mcp_client.web.resource_list import format_cr_list_display
-            kind_hint = str(result.get("kind") or (rows[0].get("kind") if rows else "") or kind_l or tool_name)
-            max_cards = int((result or {}).get("max_display") or 50)
-            return format_cr_list_display(
-                rows,
-                kind=kind_hint or None,
-                title=kind_hint or None,
-                max_cards=max_cards,
-                filter_label=(result or {}).get("filter_label"),
-            )
-        if "toponode" in name_l or "list_eda_toponodes" in name_l or kind_l == "toponode" or any(r.get("kind") == "TopoNode" for r in rows[:3]):
-            return _toponode_rows(rows)
+        if (
+            "list_eda_resources" in name_l
+            or "list-eda-resources" in name_l
+            or "list_eda_toponodes" in name_l
+            or "list-eda-toponodes" in name_l
+        ):
+            res = result if isinstance(result, dict) else {}
+            if "list_eda_toponodes" in name_l and not res.get("kind"):
+                res = {**res, "kind": "TopoNode", "resource_type": "toponode"}
+            return _cr_list_display_from_rows(rows, res, tool_name)
+        if "toponode" in name_l or kind_l == "toponode" or any(r.get("kind") == "TopoNode" for r in rows[:3]):
+            return _cr_list_display_from_rows(rows, result if isinstance(result, dict) else {}, tool_name)
         if "transaction" in name_l or rows and "transactionId" in rows[0]:
             return _transaction_rows(rows)
         for k, fn in _KIND_FORMATTERS.items():
+            if k in ("topolink", "toponode"):
+                continue
             if k in name_l or kind_l == k or kind_l == k.replace("default", "default"):
                 return fn(rows)
+        if kind_l in ("topolink", "toponode") or "topolink" in name_l:
+            return _cr_list_display_from_rows(rows, result if isinstance(result, dict) else {}, tool_name)
         if "get_eda_cr" in name_l or "get-eda-resource" in name_l:
             kind_hint = str(result.get("kind") or (rows[0].get("kind") if rows else "")).lower()
             fn = _KIND_FORMATTERS.get(kind_hint.replace(" ", ""))
@@ -872,7 +919,7 @@ def format_tool_display(tool_name: str, result: Any) -> dict[str, Any]:
     if isinstance(result, dict) and result.get("_agent_summary"):
         preview = result.get("preview") or []
         if preview and isinstance(preview[0], dict) and "state" in preview[0]:
-            return _toponode_rows(preview)
+            return _cr_list_display_from_rows(preview, result if isinstance(result, dict) else {}, tool_name)
         if preview:
             return _generic_rows(preview, title=tool_name)
         return {

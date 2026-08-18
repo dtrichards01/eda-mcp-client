@@ -1086,6 +1086,117 @@ function initEqlTab() {
   });
 }
 
+
+const LAYOUT_STORAGE_KEY = "eda-ui-layout-v1";
+
+function loadLayoutPrefs() {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLayoutPrefs(prefs) {
+  try {
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ ...loadLayoutPrefs(), ...prefs }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function applyLayoutPrefs() {
+  const prefs = loadLayoutPrefs();
+  const root = document.documentElement;
+  if (prefs.outputWidth) {
+    root.style.setProperty("--layout-output-width", `${prefs.outputWidth}px`);
+  }
+  if (prefs.splitListWidth) {
+    root.style.setProperty("--split-list-width", `${prefs.splitListWidth}px`);
+  }
+  if (prefs.outputCollapsed) {
+    document.querySelector(".layout")?.classList.add("output-collapsed");
+    document.querySelector(".output")?.classList.add("collapsed");
+    $("#toggle-output-panel")?.classList.add("active");
+  }
+}
+
+function initHorizontalResizer(handle, onResize, onComplete) {
+  if (!handle) return;
+  let startX = 0;
+  let dragging = false;
+  const onMove = (e) => {
+    if (!dragging) return;
+  onResize(e.clientX - startX);
+    startX = e.clientX;
+  };
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("dragging");
+    document.body.style.cursor = "";
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    onComplete?.();
+  };
+  handle.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    handle.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
+function initLayoutResizers() {
+  applyLayoutPrefs();
+  const layout = document.querySelector(".layout");
+  const output = document.querySelector(".output");
+  const resizer = $("#layout-output-resizer");
+  if (resizer && layout && output) {
+    initHorizontalResizer(resizer, (delta) => {
+      const current = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--layout-output-width"), 10)
+        || output.getBoundingClientRect().width;
+      const next = Math.min(Math.max(current - delta, 280), Math.floor(window.innerWidth * 0.75));
+      document.documentElement.style.setProperty("--layout-output-width", `${next}px`);
+    }, () => {
+      const w = output.getBoundingClientRect().width;
+      saveLayoutPrefs({ outputWidth: Math.round(w) });
+    });
+  }
+  document.querySelectorAll(".split").forEach((split) => {
+    if (split.classList.contains("split-resizable")) return;
+    const list = split.querySelector(".list-pane");
+    const detail = split.querySelector(".detail-pane");
+    if (!list || !detail) return;
+    split.classList.add("split-resizable");
+    const handle = document.createElement("div");
+    handle.className = "split-resizer";
+    handle.title = "Drag to resize list panel";
+    list.after(handle);
+    initHorizontalResizer(handle, (delta) => {
+      const w = list.getBoundingClientRect().width + delta;
+      const max = split.getBoundingClientRect().width * 0.55;
+      const next = Math.min(Math.max(w, 180), max);
+      document.documentElement.style.setProperty("--split-list-width", `${next}px`);
+    }, () => {
+      saveLayoutPrefs({ splitListWidth: Math.round(list.getBoundingClientRect().width) });
+    });
+  });
+  const toggleOut = $("#toggle-output-panel");
+  if (toggleOut) {
+    toggleOut.onclick = () => {
+      const collapsed = layout?.classList.toggle("output-collapsed");
+      output?.classList.toggle("collapsed", collapsed);
+      toggleOut.classList.toggle("active", collapsed);
+      saveLayoutPrefs({ outputCollapsed: collapsed });
+    };
+  }
+}
+
 function setChatLayout(isChat) {
   document.querySelector(".layout")?.classList.toggle("chat-active", isChat);
 }
@@ -1114,6 +1225,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
 });
 
 setChatLayout(document.querySelector(".tab.active")?.dataset.tab === "chat");
+initLayoutResizers();
 
 $("#refresh-tools").onclick = () => loadTools().catch((e) => showOutput(e.message, true));
 $("#refresh-resources").onclick = () => loadResources().catch((e) => showOutput(e.message, true));
@@ -1779,10 +1891,23 @@ function selectWorkflowEntry(entry, li) {
   $("#workflow-desc").textContent = `${entry.description || ""} (start_workflow${wf})`.trim();
   buildWorkflowWizardFields(entry);
   $("#run-workflow").disabled = false;
-  const confirmBtn = $("#confirm-workflow");
-  if (confirmBtn) confirmBtn.disabled = false;
+  setWorkflowRetrieveEnabled(true);
 }
 
+
+
+$("#retrieve-workflow-results").onclick = async () => {
+  const ctx = lastWorkflowRun || (selectedWorkflowEntry && {
+    workflow_definition: selectedWorkflowEntry.workflow_definition || selectedWorkflowEntry.name,
+    workflow_key: selectedWorkflowEntry.name,
+  });
+  await retrieveWorkflowResults(ctx, { maxWaitSec: 15 });
+};
+
+function setWorkflowRetrieveEnabled(on) {
+  const b = $("#retrieve-workflow-results");
+  if (b) b.disabled = !on;
+}
 
 $("#run-workflow").onclick = async () => {
   if (!selectedWorkflowEntry) return;
@@ -1790,45 +1915,7 @@ $("#run-workflow").onclick = async () => {
     syncWorkflowArgsFromWizard();
     const args = collectWorkflowFormValues();
     const defName = selectedWorkflowEntry.workflow_definition || selectedWorkflowEntry.name;
-    showOutput(`Starting ${defName} (dry-run)…`);
-    const result = await api("/api/tools/call", {
-      method: "POST",
-      body: JSON.stringify({
-        name: "start_workflow",
-        arguments: { name: defName, arguments: args, dry_run: true },
-      }),
-    });
-    const payload = result?.structuredContent || result;
-    if (result?.isError || payload?.executor === false) {
-      await showToolOutput("start_workflow", toolResultErrorText(result), true);
-      return;
-    }
-    if (payload?.workflow_pending) {
-      workflowPending = payload.workflow_pending;
-      workflowApplied = false;
-    }
-    await showToolOutput("start_workflow", payload, false);
-    if (payload?.formatted_tables?.length) {
-      appendFormattedTables(
-        (payload.tool_trace || []).map((e, i) => ({
-          ...e,
-          display: e.display || payload.formatted_tables[i],
-        }))
-      );
-    }
-  } catch (e) {
-    showOutput(e.message, true);
-  }
-};
-
-
-$("#confirm-workflow").onclick = async () => {
-  if (!selectedWorkflowEntry) return;
-  try {
-    syncWorkflowArgsFromWizard();
-    const args = collectWorkflowFormValues();
-    const defName = selectedWorkflowEntry.workflow_definition || selectedWorkflowEntry.name;
-    showOutput(`Applying ${defName}…`);
+    showOutput(`Running ${defName}…`);
     const result = await api("/api/tools/call", {
       method: "POST",
       body: JSON.stringify({
@@ -1841,10 +1928,22 @@ $("#confirm-workflow").onclick = async () => {
       await showToolOutput("start_workflow", toolResultErrorText(result), true);
       return;
     }
+    const runCtx = workflowRunContextFromPayload(payload);
+    if (runCtx) lastWorkflowRun = runCtx;
     workflowPending = null;
-    workflowApplied = true;
+    workflowApplied = null;
     await showToolOutput("start_workflow", payload, false);
-    showOutput(payload?.reply || "Workflow applied.", false);
+    if (payload?.formatted_tables?.length || payload?.tool_trace?.length) {
+      appendFormattedTables(
+        (payload.tool_trace || []).map((e, i) => ({
+          ...e,
+          display: e.display || payload.formatted_tables?.[i],
+        }))
+      );
+    }
+    if (runCtx) appendWorkflowRetrieveButton(runCtx);
+    setWorkflowRetrieveEnabled(true);
+    showOutput(payload?.reply || "Workflow completed.", false);
   } catch (e) {
     showOutput(e.message, true);
   }
@@ -2042,12 +2141,12 @@ $("#run-prompt").onclick = async () => {
     const mode = selectedWizardEntry.run_mode || "run_eda_prompt";
     if (mode === "start_workflow") {
       const defName = selectedWizardEntry.workflow_definition || selectedWizardEntry.name;
-      showOutput(`Starting ${defName} (dry-run)…`);
+      showOutput(`Running ${defName}…`);
       const result = await api("/api/tools/call", {
         method: "POST",
         body: JSON.stringify({
           name: "start_workflow",
-          arguments: { name: defName, arguments: args, dry_run: true },
+          arguments: { name: defName, arguments: args, dry_run: false },
         }),
       });
       if (result.isError) {
@@ -2605,6 +2704,102 @@ let chatHistory = [];
 let workflowPending = null;
 let workflowApplied = null;
 
+function sanitizeWorkflowChatState() {
+  if (workflowPending === true || workflowPending === false || workflowPending == null) {
+    if (workflowPending !== null && typeof workflowPending !== "object") workflowPending = null;
+  }
+  if (workflowApplied === true || workflowApplied === false) {
+    workflowApplied = null;
+  }
+  if (workflowPending != null && typeof workflowPending !== "object") workflowPending = null;
+  if (workflowApplied != null && typeof workflowApplied !== "object") workflowApplied = null;
+}
+
+let lastWorkflowRun = null;
+
+function workflowRunContextFromPayload(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const ctx = payload.workflow_run_context;
+  if (ctx && typeof ctx === "object" && (ctx.workflow_name || ctx.workflow_key || ctx.workflow_definition)) {
+    return { ...ctx };
+  }
+  const outcome = payload.outcome;
+  if (outcome && typeof outcome === "object") {
+    const wfCr = outcome.workflow_cr;
+    const meta = wfCr?.metadata || {};
+    const spec = wfCr?.spec || {};
+    const name = meta.name || outcome.workflow_name;
+    if (name) {
+      return {
+        workflow_name: name,
+        workflow_key: outcome.workflow_key || spec.type || "",
+        workflow_definition: outcome.workflow_definition || spec.type || "",
+        namespace: meta.namespace || null,
+      };
+    }
+  }
+  return null;
+}
+
+async function retrieveWorkflowResults(ctx, opts = {}) {
+  const context = ctx || lastWorkflowRun;
+  if (!context || !context.workflow_name && !context.workflow_key && !context.workflow_definition) {
+    showOutput("No workflow run context — run a workflow first.", true);
+    return null;
+  }
+  const maxWait = opts.maxWaitSec ?? 15;
+  showOutput(`Retrieving diagnostic results for ${context.workflow_name || context.workflow_definition || context.workflow_key}…`);
+  try {
+    const result = await api("/api/workflows/retrieve-results", {
+      method: "POST",
+      body: JSON.stringify({
+        workflow_name: context.workflow_name || null,
+        workflow_key: context.workflow_key || null,
+        workflow_definition: context.workflow_definition || null,
+        namespace: context.namespace || null,
+        max_wait_sec: maxWait,
+      }),
+    });
+    if (result?.formatted_tables?.length) {
+      appendFormattedTables((result.tool_trace || []).map((e, i) => ({
+        ...e,
+        display: e.display || result.formatted_tables?.[i],
+      })));
+    }
+    if (result?.reply) appendRichBubble("assistant", result.reply);
+    showOutput(result?.summary_note || result?.reply || "Retrieve complete.", !result?.ok);
+    return result;
+  } catch (e) {
+    showOutput(e.message, true);
+    return null;
+  }
+}
+
+function appendWorkflowRetrieveButton(ctx, mount) {
+  const context = ctx || lastWorkflowRun;
+  if (!context || (!context.workflow_name && !context.workflow_key && !context.workflow_definition)) return;
+  const box = mount || $("#chat-messages");
+  if (!box) return;
+  const wrap = document.createElement("div");
+  wrap.className = "workflow-retrieve-wrap chat-action-row";
+  const label = context.workflow_name || context.workflow_definition || context.workflow_key;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn secondary small";
+  btn.textContent = `Get diagnostic results (${label})`;
+  btn.onclick = () => retrieveWorkflowResults(context).catch(() => {});
+  wrap.appendChild(btn);
+  const btnQuick = document.createElement("button");
+  btnQuick.type = "button";
+  btnQuick.className = "btn ghost small";
+  btnQuick.textContent = "Check now (no wait)";
+  btnQuick.onclick = () => retrieveWorkflowResults(context, { maxWaitSec: 0 }).catch(() => {});
+  wrap.appendChild(btnQuick);
+  box.appendChild(wrap);
+  box.scrollTop = box.scrollHeight;
+}
+
+
 /** Persist chat transcript across session expiry / Keycloak re-login (not tokens). */
 const CHAT_PERSIST_KEY = "eda_chat_persist_v1";
 const CHAT_PERSIST_MAX_HTML = 1_500_000; // ~1.5MB safety cap
@@ -2723,6 +2918,7 @@ function restoreChatUiIfNeeded(auth) {
   }
   if (data.workflowPending !== undefined) workflowPending = data.workflowPending;
   if (data.workflowApplied !== undefined) workflowApplied = data.workflowApplied;
+  sanitizeWorkflowChatState();
   if (typeof data.html === "string" && data.html.trim()) {
     box.innerHTML = data.html;
     // Strip ephemeral thinking bubbles left mid-request
@@ -5459,6 +5655,7 @@ async function _sendChatImpl() {
   lastChatSubmitKey = submitKey;
   lastChatSubmitAt = now;
 
+  sanitizeWorkflowChatState();
   chatInFlight = true;
   chatAbortController = new AbortController();
   setChatComposerBusy(true);
@@ -5510,6 +5707,10 @@ async function _sendChatImpl() {
     if ("workflow_pending" in result) workflowPending = result.workflow_pending;
     if ("workflow_applied" in result) workflowApplied = result.workflow_applied;
     appendFormattedTables(result.tool_trace);
+    if (result.workflow_run_context) {
+      lastWorkflowRun = result.workflow_run_context;
+      appendWorkflowRetrieveButton(result.workflow_run_context);
+    }
     appendRichBubble("assistant", result.reply || "(no response)");
     if (result.eql_suggestions?.length) {
       appendEqlSuggestionCards(result.eql_suggestions);
@@ -5614,6 +5815,8 @@ if (!window.__edaMcpChatBound) {
   bindChatComposerOnce();
   $("#chat-clear")?.addEventListener("click", () => {
     chatHistory = [];
+    const runCtx = workflowRunContextFromPayload(payload);
+    if (runCtx) lastWorkflowRun = runCtx;
     workflowPending = null;
     workflowApplied = null;
     clearPersistedChatUi();

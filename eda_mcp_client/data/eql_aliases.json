@@ -228,16 +228,12 @@
     {
       "id": "srl-ldp",
       "alias": "srl ldp",
-      "title": "SRL LDP (if present)",
-      "description": "NOTE: LDP on DCGW/WAN NI may be empty on fabric leaves \u2014 often empty in EVPN lab.",
+      "title": "SRL LDP received prefix FEC bindings",
+      "description": "IPv4 LDP bindings (received-prefix-fec): label, used-in-forwarding, ingress-lsr-fec, entropy-label-transmit, prefix-fec keys. On WAN/MPLS nodes; often empty on pure EVPN fabric leaves.",
       "platform": "srl",
       "category": "ldp",
       "enabled": true,
-      "note_only": true,
-      "eql": ".namespace.node.srl.network-instance.protocols.ldp",
-      "updated_at": "2026-08-13T14:48:07Z",
-      "counter_only": false,
-      "cli_only": false
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-prefix-fec"
     },
     {
       "id": "srl-l3vpn-ipv4",
@@ -1036,6 +1032,46 @@
       "counter_only": false,
       "note_only": false,
       "cli_only": false
+    },
+    {
+      "id": "srl-ldp-bindings",
+      "alias": "srl ldp bindings",
+      "title": "SRL LDP IPv4 bindings (all)",
+      "description": "Parent bindings table \u2014 exposes all nested LDP binding metrics under ipv4.bindings.",
+      "platform": "srl",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings"
+    },
+    {
+      "id": "srl-ldp-advertised",
+      "alias": "srl ldp advertised",
+      "title": "SRL LDP advertised prefix FEC",
+      "description": "Outbound LDP prefix FEC label bindings.",
+      "platform": "srl",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.advertised-prefix-fec"
+    },
+    {
+      "id": "srl-ldp-received-address",
+      "alias": "srl ldp received-address",
+      "title": "SRL LDP received address bindings",
+      "description": "Received address bindings under ipv4.bindings.",
+      "platform": "srl",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-address"
+    },
+    {
+      "id": "srl-ldp-next-hop",
+      "alias": "srl ldp next-hop",
+      "title": "SRL LDP FEC next-hop",
+      "description": "Nested next-hop rows for received prefix FEC (next-hop, next-hop-type, interface).",
+      "platform": "srl",
+      "category": "ldp",
+      "enabled": true,
+      "eql": ".namespace.node.srl.network-instance.protocols.ldp.ipv4.bindings.received-prefix-fec.next-hop"
     }
   ]
 }

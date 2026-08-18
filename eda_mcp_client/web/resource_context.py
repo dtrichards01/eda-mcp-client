@@ -113,6 +113,10 @@ def is_show_instance_followup(query: str) -> bool:
     cand = m.group(1)
     if cand.lower() in _SKIP:
         return False
+    from eda_mcp_client.web.query_resolver import _is_cr_type_name
+
+    if _is_cr_type_name(cand):
+        return False
     return bool(_INSTANCE.match(cand))
 
 
