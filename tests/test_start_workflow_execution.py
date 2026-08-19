@@ -105,8 +105,32 @@ def test_format_start_workflow_executor_payload():
         ],
     }
     disp = format_tool_display("start_workflow", payload)
-    assert disp["type"] == "text"
-    assert "ping" in disp["markdown"]
+    assert disp["type"] == "table"
+    assert disp["rows"] == [["leaf-1"]]
+
+
+def test_format_diagnostic_workflow_run_display_includes_exec_tables():
+    from eda_mcp_client.web.workflow_prompt_catalog import format_diagnostic_workflow_run_display
+
+    payload = {
+        "ok": True,
+        "executor": True,
+        "workflow": "islping",
+        "workflow_definition": "fabrics-islping",
+        "outcome": {"summary": "Workflow **fabrics-islping** started."},
+        "formatted_tables": [
+            {
+                "type": "table",
+                "title": "fabrics-islping — wf-1",
+                "headers": ["Link / Target", "Success"],
+                "rows": [["isl-a", "yes"]],
+                "markdown": "| Link / Target | Success |\n| --- | --- |\n| isl-a | yes |",
+            },
+        ],
+    }
+    disp = format_diagnostic_workflow_run_display(payload)
+    assert disp["type"] == "table"
+    assert disp["rows"] == [["isl-a", "yes"]]
 
 
 def test_list_eda_toponodes_uses_cr_list_cards():

@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 import time
 from typing import Any, Awaitable, Callable
+
+import httpx
 
 ExecuteFn = Callable[[Any, str, dict[str, Any]], Awaitable[Any]]
 
@@ -105,6 +108,216 @@ async def mcp_tool_available(client: Any, tool_name: str) -> bool:
         return False
 
 
+def _eda_api_host(config: Any | None = None) -> str | None:
+    from eda_mcp_client.auth import EdaAuthConfig, load_auth_config
+
+    cfg = config if isinstance(config, EdaAuthConfig) else load_auth_config()
+    host = (cfg.host or os.environ.get("EDA_URL") or "").strip()
+    return host.rstrip("/") if host else None
+
+
+def _workflows_v1_path(namespace: str, name: str, *, artifacts: bool = False) -> str:
+    suffix = "/_artifacts" if artifacts else ""
+    return (
+        f"/workflows/v1/{WORKFLOW_CR_API_VERSION}/namespaces/{namespace.strip()}"
+        f"/workflows/{name.strip()}{suffix}"
+    )
+
+
+async def _resolve_bearer_token(token: str | None = None) -> str | None:
+    if token:
+        return token
+    try:
+        from eda_mcp_client.web.auth_session import resolve_token_provider
+        from eda_mcp_client.web.request_context import get_request
+
+        provider = await resolve_token_provider(get_request())
+        return await provider.get_access_token()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from eda_mcp_client.auth import get_shared_token_provider
+
+        provider = get_shared_token_provider()
+        return await provider.get_access_token()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _merge_workflow_artifacts(workflow: dict[str, Any], artifacts: Any) -> dict[str, Any]:
+    """Attach artifact output when status.output.details is missing."""
+    status = workflow.get("status") if isinstance(workflow.get("status"), dict) else {}
+    output = status.get("output") if isinstance(status.get("output"), dict) else {}
+    details = output.get("details")
+    if isinstance(details, list) and details:
+        return workflow
+
+    artifact_details: list[Any] | None = None
+    if isinstance(artifacts, list):
+        for item in artifacts:
+            if not isinstance(item, dict):
+                continue
+            item_output = item.get("output") if isinstance(item.get("output"), dict) else {}
+            item_details = item_output.get("details")
+            if isinstance(item_details, list) and item_details:
+                artifact_details = item_details
+                break
+            if isinstance(item.get("details"), list) and item.get("details"):
+                artifact_details = item["details"]
+                break
+    elif isinstance(artifacts, dict):
+        item_output = artifacts.get("output") if isinstance(artifacts.get("output"), dict) else {}
+        item_details = item_output.get("details")
+        if isinstance(item_details, list) and item_details:
+            artifact_details = item_details
+
+    if not artifact_details:
+        return workflow
+
+    merged = dict(workflow)
+    merged_status = dict(status)
+    merged_output = dict(output)
+    merged_output["details"] = artifact_details
+    merged_status["output"] = merged_output
+    merged["status"] = merged_status
+    return merged
+
+
+async def fetch_workflow_via_workflows_v1_api(
+    name: str,
+    namespace: str,
+    *,
+    token: str | None = None,
+    include_artifacts: bool = True,
+) -> dict[str, Any] | None:
+    """Read Workflow CR status.output via EDA workflows/v1 REST (UI API)."""
+    wf_name = (name or "").strip()
+    wf_ns = (namespace or "").strip()
+    if not wf_name or not wf_ns:
+        return None
+
+    from eda_mcp_client.auth import load_auth_config
+
+    cfg = load_auth_config()
+    host = _eda_api_host(cfg)
+    if not host:
+        return None
+
+    bearer = await _resolve_bearer_token(token)
+    if not bearer:
+        return None
+
+    headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
+    path = _workflows_v1_path(wf_ns, wf_name)
+    url = f"{host}{path}"
+    try:
+        async with httpx.AsyncClient(verify=cfg.verify_ssl, timeout=30.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                logger.debug("workflows/v1 GET %s -> %s", path, resp.status_code)
+                return None
+            obj = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("workflows/v1 GET %s failed: %s", path, exc)
+        return None
+
+    if not isinstance(obj, dict):
+        return None
+
+    if include_artifacts and not _row_has_workflow_output(obj):
+        artifacts = await fetch_workflow_artifacts_via_workflows_v1_api(
+            wf_name, wf_ns, token=bearer,
+        )
+        if artifacts is not None:
+            obj = _merge_workflow_artifacts(obj, artifacts)
+    return obj
+
+
+def _row_has_workflow_output(row: dict[str, Any]) -> bool:
+    status = row.get("status") if isinstance(row.get("status"), dict) else {}
+    output = status.get("output") if isinstance(status.get("output"), dict) else {}
+    details = output.get("details")
+    return isinstance(details, list) and bool(details)
+
+
+async def fetch_workflow_artifacts_via_workflows_v1_api(
+    name: str,
+    namespace: str,
+    *,
+    token: str | None = None,
+) -> Any | None:
+    """Fetch workflow _artifacts collection from workflows/v1 API."""
+    wf_name = (name or "").strip()
+    wf_ns = (namespace or "").strip()
+    if not wf_name or not wf_ns:
+        return None
+
+    from eda_mcp_client.auth import load_auth_config
+
+    cfg = load_auth_config()
+    host = _eda_api_host(cfg)
+    if not host:
+        return None
+
+    bearer = await _resolve_bearer_token(token)
+    if not bearer:
+        return None
+
+    headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
+    path = _workflows_v1_path(wf_ns, wf_name, artifacts=True)
+    url = f"{host}{path}"
+    try:
+        async with httpx.AsyncClient(verify=cfg.verify_ssl, timeout=30.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                logger.debug("workflows/v1 GET %s -> %s", path, resp.status_code)
+                return None
+            return resp.json()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("workflows/v1 GET %s failed: %s", path, exc)
+        return None
+
+
+async def fetch_workflow_cr_via_kubectl(
+    name: str,
+    namespace: str,
+) -> dict[str, Any] | None:
+    """Read a Workflow CR with status.output via kubectl (MCP get-eda-resource returns empty for Workflow)."""
+    wf_name = (name or "").strip()
+    wf_ns = (namespace or "").strip()
+    if not wf_name or not wf_ns:
+        return None
+    kubectl = shutil.which("kubectl")
+    if not kubectl:
+        return None
+    proc = await asyncio.create_subprocess_exec(
+        kubectl,
+        "get",
+        "workflow",
+        wf_name,
+        "-n",
+        wf_ns,
+        "-o",
+        "json",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode:
+        logger.debug(
+            "kubectl get workflow %s -n %s failed: %s",
+            wf_name,
+            wf_ns,
+            stderr.decode(errors="replace").strip(),
+        )
+        return None
+    try:
+        obj = json.loads(stdout.decode(errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 async def create_workflow_cr_via_kubectl(workflow_cr: dict[str, Any]) -> dict[str, Any]:
     trace: list[dict[str, Any]] = []
     kubectl = shutil.which("kubectl")
@@ -181,6 +394,8 @@ async def create_workflow_cr_via_mcp(
     *,
     tool_name: str = CREATE_WORKFLOW_MCP_TOOL,
 ) -> dict[str, Any]:
+    from eda_mcp_client.web.tool_results import to_plain_dict
+
     trace: list[dict[str, Any]] = []
     if not await mcp_tool_available(client, tool_name):
         return {
@@ -189,7 +404,8 @@ async def create_workflow_cr_via_mcp(
             "trace": trace,
             "workflow_cr": workflow_cr,
         }
-    result = await execute(client, tool_name, dict(workflow_cr))
+    cr_payload = to_plain_dict(workflow_cr)
+    result = await execute(client, tool_name, cr_payload)
     trace.append({
         "name": tool_name,
         "arguments": workflow_cr,

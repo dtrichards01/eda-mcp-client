@@ -1229,7 +1229,12 @@ initLayoutResizers();
 
 $("#refresh-tools").onclick = () => loadTools().catch((e) => showOutput(e.message, true));
 $("#refresh-resources").onclick = () => loadResources().catch((e) => showOutput(e.message, true));
-$("#refresh-prompts").onclick = () => loadPrompts().catch((e) => showOutput(e.message, true));
+$("#refresh-prompts").onclick = () => {
+  cachedPromptCatalog = null;
+  cachedNamespaces = null;
+  suggestedPromptNamespace = "";
+  loadPrompts().catch((e) => showOutput(e.message, true));
+};
 $("#tool-search").oninput = () => loadTools().catch(() => {});
 
 $("#call-tool").onclick = async () => {
@@ -1493,6 +1498,30 @@ function resetOutputView() {
   output?.classList.remove("hidden");
   showingRawOutput = false;
   lastToolResult = null;
+}
+
+function pickPrimaryResultDisplay(result) {
+  const tables = result?.formatted_tables || [];
+  for (const d of tables) {
+    if (!d || d.type === "error" || d.type === "text") continue;
+    if (d.type === "cr_list_cards" || d.rows?.length || d.markdown || d.cards?.length) return d;
+  }
+  for (const entry of mergeResultDisplays(result || {})) {
+    const d = entry.display;
+    if (!d || d.type === "error" || d.type === "text") continue;
+    if (d.type === "cr_list_cards" || d.rows?.length || d.markdown || d.cards?.length) return d;
+  }
+  return null;
+}
+
+function showFormattedResultOutput(result, isError = false) {
+  const display = pickPrimaryResultDisplay(result);
+  if (display) {
+    renderToolOutputDisplay(display, result);
+    return;
+  }
+  const text = result?.summary_note || result?.reply || (typeof result === "string" ? result : "Done.");
+  showOutput(text, isError);
 }
 
 function showOutput(data, isError = false) {
@@ -1823,6 +1852,8 @@ async function loadResources() {
 let cachedPromptCatalog = null;
 let cachedWorkflowCatalog = null;
 let selectedWorkflowEntry = null;
+const PROMPT_NAMESPACE_KEY = "eda_prompt_namespace_v1";
+let suggestedPromptNamespace = "";
 
 
 async function ensureWorkflowCatalog() {
@@ -1837,6 +1868,10 @@ function collectWorkflowFormValues() {
   if (!fields) return args;
   fields.querySelectorAll("[data-arg]").forEach((el) => {
     const key = el.dataset.arg;
+    if (el.type === "checkbox") {
+      if (el.checked) args[key] = true;
+      return;
+    }
     if (el.multiple) {
       const selected = Array.from(el.selectedOptions).map((o) => o.value).filter(Boolean);
       if (selected.length) args[key] = selected.join(",");
@@ -1864,9 +1899,9 @@ async function buildWorkflowWizardFields(entry) {
     if (ta) ta.value = "{}";
     return;
   }
-  let namespace = "eda";
+  await loadPromptNamespaces();
   const nsField = schema.find((f) => f.widget === "namespace" || f.name === "namespace");
-  if (nsField && nsField.default) namespace = nsField.default;
+  const namespace = resolvePromptNamespace(nsField?.default || "");
   for (const field of schema) {
     await renderFormField(field, wrap, namespace);
     const lastLabel = wrap.lastElementChild;
@@ -1879,6 +1914,7 @@ async function buildWorkflowWizardFields(entry) {
       });
     }
   }
+  bindPromptNamespaceRefresh(wrap, syncWorkflowArgsFromWizard);
   syncWorkflowArgsFromWizard();
 }
 
@@ -1929,21 +1965,16 @@ $("#run-workflow").onclick = async () => {
       return;
     }
     const runCtx = workflowRunContextFromPayload(payload);
-    if (runCtx) lastWorkflowRun = runCtx;
+    if (runCtx) rememberWorkflowRun(runCtx);
     workflowPending = null;
     workflowApplied = null;
     await showToolOutput("start_workflow", payload, false);
     if (payload?.formatted_tables?.length || payload?.tool_trace?.length) {
-      appendFormattedTables(
-        (payload.tool_trace || []).map((e, i) => ({
-          ...e,
-          display: e.display || payload.formatted_tables?.[i],
-        }))
-      );
+      appendFormattedTables(mergeResultDisplays(payload));
     }
     if (runCtx) appendWorkflowRetrieveButton(runCtx);
     setWorkflowRetrieveEnabled(true);
-    showOutput(payload?.reply || "Workflow completed.", false);
+    showFormattedResultOutput(payload, false);
   } catch (e) {
     showOutput(e.message, true);
   }
@@ -1964,34 +1995,115 @@ async function ensurePromptCatalog() {
   return cachedPromptCatalog;
 }
 
-async function loadPromptNamespaces() {
-  if (cachedNamespaces) return cachedNamespaces;
+async function loadPromptNamespaces(force = false) {
+  if (cachedNamespaces && !force) return cachedNamespaces;
   try {
     const data = await api("/api/namespaces");
     cachedNamespaces = (data && data.namespaces) ? data.namespaces : (Array.isArray(data) ? data : []);
+    suggestedPromptNamespace = data?.suggested || "";
   } catch {
     cachedNamespaces = ["eda"];
+    suggestedPromptNamespace = "eda";
   }
   return cachedNamespaces;
 }
 
+function resolvePromptNamespace(fieldDefault = "") {
+  const namespaces = cachedNamespaces || [];
+  const saved = localStorage.getItem(PROMPT_NAMESPACE_KEY);
+  if (saved && namespaces.includes(saved)) return saved;
+  const def = (fieldDefault || "").trim();
+  if (def && namespaces.includes(def)) return def;
+  if (suggestedPromptNamespace && namespaces.includes(suggestedPromptNamespace)) {
+    return suggestedPromptNamespace;
+  }
+  const lab = namespaces.find((n) => n.startsWith("clab-"));
+  if (lab) return lab;
+  return namespaces[0] || def || "eda";
+}
+
+function rememberPromptNamespace(ns) {
+  const val = (ns || "").trim();
+  if (val) localStorage.setItem(PROMPT_NAMESPACE_KEY, val);
+}
+
 
 async function loadPromptNodeOptions(namespace) {
-  const ns = namespace || "eda";
+  const ns = namespace || resolvePromptNamespace();
   const data = await api(`/api/prompts/options?field=node&namespace=${encodeURIComponent(ns)}`);
   return (data && data.options) ? data.options : [];
 }
 
 async function loadPromptFabricOptions(namespace) {
-  const ns = namespace || "eda";
+  const ns = namespace || resolvePromptNamespace();
   const data = await api(`/api/prompts/options?field=fabric&namespace=${encodeURIComponent(ns)}`);
   return (data && data.options) ? data.options : [];
 }
 
+async function loadPromptVirtualNetworkOptions(namespace) {
+  const ns = namespace || resolvePromptNamespace();
+  const data = await api(`/api/prompts/options?field=virtualnetwork&namespace=${encodeURIComponent(ns)}`);
+  return (data && data.options) ? data.options : [];
+}
+
 async function loadIslOptions(namespace) {
-  const ns = namespace || "eda";
+  const ns = namespace || resolvePromptNamespace();
   const data = await api(`/api/prompts/options?field=isl&namespace=${encodeURIComponent(ns)}`);
   return (data && data.options) ? data.options : [];
+}
+
+function optionSelectHtml(options, { blank = true, blankLabel = "— select —", def = "", multiple = false } = {}) {
+  const parts = [];
+  if (blank && !multiple) {
+    parts.push(`<option value="">${escapeHtml(blankLabel)}</option>`);
+  }
+  for (const o of options || []) {
+    const v = o.value || o.label || o;
+    const lbl = o.label || v;
+    const sel = !multiple && def && String(v) === String(def) ? " selected" : "";
+    parts.push(`<option value="${escapeHtml(String(v))}"${sel}>${escapeHtml(String(lbl))}</option>`);
+  }
+  return parts.join("");
+}
+
+async function refreshPromptNamespaceDependents(container, namespace) {
+  if (!container) return;
+  const ns = namespace || resolvePromptNamespace();
+  const [nodes, fabrics, vnets, isls] = await Promise.all([
+    loadPromptNodeOptions(ns),
+    loadPromptFabricOptions(ns),
+    loadPromptVirtualNetworkOptions(ns),
+    loadIslOptions(ns),
+  ]);
+  container.querySelectorAll('select[data-widget="node"]').forEach((sel) => {
+    const current = sel.value;
+    sel.innerHTML = optionSelectHtml(nodes, { blankLabel: "— select node —", def: current });
+    if (current) sel.value = current;
+  });
+  container.querySelectorAll('select[data-widget="nodes"]').forEach((sel) => {
+    const selected = new Set(Array.from(sel.selectedOptions).map((o) => o.value));
+    sel.innerHTML = optionSelectHtml(nodes, { blank: false, multiple: true });
+    Array.from(sel.options).forEach((opt) => {
+      if (selected.has(opt.value)) opt.selected = true;
+    });
+  });
+  container.querySelectorAll('select[data-widget="fabric"]').forEach((sel) => {
+    const current = sel.value;
+    sel.innerHTML = optionSelectHtml(fabrics, { blankLabel: "— select fabric —", def: current });
+    if (current) sel.value = current;
+  });
+  container.querySelectorAll('select[data-widget="virtualnetwork"]').forEach((sel) => {
+    const current = sel.value;
+    sel.innerHTML = optionSelectHtml(vnets, { blankLabel: "— select virtual network —", def: current });
+    if (current) sel.value = current;
+  });
+  container.querySelectorAll('select[data-widget="isl"]').forEach((sel) => {
+    const selected = new Set(Array.from(sel.selectedOptions).map((o) => o.value));
+    sel.innerHTML = optionSelectHtml(isls, { blank: false, multiple: true });
+    Array.from(sel.options).forEach((opt) => {
+      if (selected.has(opt.value)) opt.selected = true;
+    });
+  });
 }
 
 function collectFormValues() {
@@ -2000,6 +2112,10 @@ function collectFormValues() {
   if (!fields) return args;
   fields.querySelectorAll("[data-arg]").forEach((el) => {
     const key = el.dataset.arg;
+    if (el.type === "checkbox") {
+      if (el.checked) args[key] = true;
+      return;
+    }
     if (el.multiple) {
       const selected = Array.from(el.selectedOptions).map((o) => o.value).filter(Boolean);
       if (selected.length) args[key] = selected.join(",");
@@ -2029,7 +2145,8 @@ async function renderFormField(field, container, namespace) {
 
   if (field.widget === "namespace") {
     const ns = await loadPromptNamespaces();
-    const opts = ns.map((n) => `<option value="${escapeHtml(n)}"${n === def ? " selected" : ""}>${escapeHtml(n)}</option>`).join("");
+    const selected = resolvePromptNamespace(def);
+    const opts = ns.map((n) => `<option value="${escapeHtml(n)}"${n === selected ? " selected" : ""}>${escapeHtml(n)}</option>`).join("");
     label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="namespace">${opts}</select>${hint}`;
   } else if (field.widget === "select" && field.options) {
     const opts = field.options.map((o) => {
@@ -2040,33 +2157,22 @@ async function renderFormField(field, container, namespace) {
     label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
   } else if (field.widget === "fabric") {
     const fabrics = await loadPromptFabricOptions(namespace);
-    const opts = ['<option value="">— select fabric —</option>']
-      .concat(fabrics.map((o) => {
-        const v = o.value || o.label || o;
-        const lbl = o.label || v;
-        const sel = def && String(v) === def ? " selected" : "";
-        return `<option value="${escapeHtml(String(v))}"${sel}>${escapeHtml(String(lbl))}</option>`;
-      }))
-      .join("");
-    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="fabric">${optionSelectHtml(fabrics, { blankLabel: "— select fabric —", def })}</select>${hint}`;
+  } else if (field.widget === "virtualnetwork") {
+    const vnets = await loadPromptVirtualNetworkOptions(namespace);
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="virtualnetwork">${optionSelectHtml(vnets, { blankLabel: "— select virtual network —", def })}</select>${hint}`;
   } else if (field.widget === "node") {
     const nodes = await loadPromptNodeOptions(namespace);
-    const opts = ['<option value="">— select node —</option>']
-      .concat(nodes.map((o) => {
-        const v = o.value || o.label || o;
-        const lbl = o.label || v;
-        const sel = def && String(v) === def ? " selected" : "";
-        return `<option value="${escapeHtml(String(v))}"${sel}>${escapeHtml(String(lbl))}</option>`;
-      }))
-      .join("");
-    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}">${opts}</select>${hint}`;
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="node">${optionSelectHtml(nodes, { blankLabel: "— select node —", def })}</select>${hint}`;
+  } else if (field.widget === "nodes") {
+    const nodes = await loadPromptNodeOptions(namespace);
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="nodes" multiple>${optionSelectHtml(nodes, { blank: false, multiple: true })}</select>${hint}`;
   } else if (field.widget === "isl") {
     const isls = await loadIslOptions(namespace);
-    const opts = isls.map((o) => {
-      const v = o.value || o.label || o;
-      return `<option value="${escapeHtml(String(v))}">${escapeHtml(String(o.label || v))}</option>`;
-    }).join("");
-    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" multiple>${opts}</select>${hint}`;
+    label.innerHTML = `${labelHtml}<select data-arg="${escapeHtml(field.name)}" data-widget="isl" multiple>${optionSelectHtml(isls, { blank: false, multiple: true })}</select>${hint}`;
+  } else if (field.widget === "checkbox") {
+    const checked = def === "true" ? " checked" : "";
+    label.innerHTML = `${labelHtml}<input type="checkbox" data-arg="${escapeHtml(field.name)}"${checked} />${hint}`;
   } else if (field.widget === "number") {
     label.innerHTML = `${labelHtml}<input type="number" data-arg="${escapeHtml(field.name)}" value="${escapeHtml(def)}" />${hint}`;
   } else {
@@ -2077,16 +2183,17 @@ async function renderFormField(field, container, namespace) {
     inp.addEventListener("input", syncPromptArgsFromWizard);
     inp.addEventListener("change", syncPromptArgsFromWizard);
   });
-  if (field.widget === "namespace") {
-    const sel = label.querySelector("select");
-    if (sel) sel.addEventListener("change", async () => {
-      const islSel = container.querySelector('[data-arg="isls"], [data-arg="interSwitchLinks"]');
-      if (!islSel) return;
-      const isls = await loadIslOptions(sel.value);
-      islSel.innerHTML = isls.map((o) => `<option value="${escapeHtml(o.value || o.label)}">${escapeHtml(o.label || o.value)}</option>`).join("");
-      syncPromptArgsFromWizard();
-    });
-  }
+}
+
+function bindPromptNamespaceRefresh(container, syncFn = syncPromptArgsFromWizard) {
+  const sel = container?.querySelector('select[data-widget="namespace"]');
+  if (!sel || sel.dataset.nsBound === "1") return;
+  sel.dataset.nsBound = "1";
+  sel.addEventListener("change", async () => {
+    rememberPromptNamespace(sel.value);
+    await refreshPromptNamespaceDependents(container, sel.value);
+    syncFn();
+  });
 }
 
 async function buildPromptWizardFields(entry) {
@@ -2100,12 +2207,13 @@ async function buildPromptWizardFields(entry) {
     if (ta) ta.value = "{}";
     return;
   }
-  let namespace = "eda";
+  await loadPromptNamespaces();
   const nsField = schema.find((f) => f.widget === "namespace" || f.name === "namespace");
-  if (nsField && nsField.default) namespace = nsField.default;
+  const namespace = resolvePromptNamespace(nsField?.default || "");
   for (const field of schema) {
     await renderFormField(field, wrap, namespace);
   }
+  bindPromptNamespaceRefresh(wrap, syncPromptArgsFromWizard);
   syncPromptArgsFromWizard();
 }
 
@@ -2188,11 +2296,13 @@ $("#preview-prompt").onclick = async () => {
   }
 };
 
-$("#refresh-prompts").onclick = () => {
-  cachedPromptCatalog = null;
+
+$("#refresh-workflows")?.addEventListener("click", () => {
+  cachedWorkflowCatalog = null;
   cachedNamespaces = null;
-  loadPrompts().catch((e) => showOutput(e.message, true));
-};
+  suggestedPromptNamespace = "";
+  loadWorkflows().catch((e) => showOutput(e.message, true));
+});
 
 $("#clear-output").onclick = () => {
   resetOutputView();
@@ -2224,6 +2334,8 @@ initChatPromptAutocomplete();
     try {
       restoreChatUiIfNeeded(authState);
       restoreEqlTabUiIfNeeded(authState);
+      const savedRun = restoreWorkflowRun();
+      if (savedRun) lastWorkflowRun = savedRun;
     } catch {
       /* ignore */
     }
@@ -2717,6 +2829,32 @@ function sanitizeWorkflowChatState() {
 
 let lastWorkflowRun = null;
 
+function persistWorkflowRun(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  try {
+    localStorage.setItem(WORKFLOW_RUN_PERSIST_KEY, JSON.stringify(ctx));
+  } catch (_) {
+    /* ignore quota / private mode */
+  }
+}
+
+function restoreWorkflowRun() {
+  try {
+    const raw = localStorage.getItem(WORKFLOW_RUN_PERSIST_KEY);
+    if (!raw) return null;
+    const ctx = JSON.parse(raw);
+    return ctx && typeof ctx === "object" ? ctx : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function rememberWorkflowRun(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  lastWorkflowRun = { ...ctx };
+  persistWorkflowRun(lastWorkflowRun);
+}
+
 function workflowRunContextFromPayload(payload) {
   if (!payload || typeof payload !== "object") return null;
   const ctx = payload.workflow_run_context;
@@ -2760,14 +2898,12 @@ async function retrieveWorkflowResults(ctx, opts = {}) {
         max_wait_sec: maxWait,
       }),
     });
-    if (result?.formatted_tables?.length) {
-      appendFormattedTables((result.tool_trace || []).map((e, i) => ({
-        ...e,
-        display: e.display || result.formatted_tables?.[i],
-      })));
+    if (result?.workflow_run_context) rememberWorkflowRun(result.workflow_run_context);
+    if (result?.formatted_tables?.length || result?.tool_trace?.length) {
+      appendFormattedTables(mergeResultDisplays(result));
     }
     if (result?.reply) appendRichBubble("assistant", result.reply);
-    showOutput(result?.summary_note || result?.reply || "Retrieve complete.", !result?.ok);
+    showFormattedResultOutput(result, !result?.ok);
     return result;
   } catch (e) {
     showOutput(e.message, true);
@@ -2802,6 +2938,7 @@ function appendWorkflowRetrieveButton(ctx, mount) {
 
 /** Persist chat transcript across session expiry / Keycloak re-login (not tokens). */
 const CHAT_PERSIST_KEY = "eda_chat_persist_v1";
+const WORKFLOW_RUN_PERSIST_KEY = "eda_workflow_run_v1";
 const CHAT_PERSIST_MAX_HTML = 1_500_000; // ~1.5MB safety cap
 const EQL_TAB_PERSIST_KEY = "eda_eql_tab_persist_v1";
 let chatPersistTimer = null;
@@ -5543,6 +5680,23 @@ function appendRichBubble(role, content, extraClass = "") {
   return div;
 }
 
+function mergeResultDisplays(result) {
+  const tables = result?.formatted_tables || [];
+  const trace = result?.tool_trace || [];
+  if (!tables.length) return trace;
+  const merged = trace.map((entry, i) => ({
+    ...entry,
+    display: entry.display || tables[i],
+  }));
+  const shown = new Set(merged.map((entry) => entry.display).filter(Boolean));
+  for (const display of tables) {
+    if (!display || display.type === "error" || display.type === "text" || shown.has(display)) continue;
+    shown.add(display);
+    merged.push({ name: "workflow-result", phase: "workflow-result", display });
+  }
+  return merged;
+}
+
 function appendFormattedTables(trace) {
   const box = $("#chat-messages");
   if (!box) return;
@@ -5706,9 +5860,9 @@ async function _sendChatImpl() {
     chatHistory.push({ role: "assistant", content: assistantContent });
     if ("workflow_pending" in result) workflowPending = result.workflow_pending;
     if ("workflow_applied" in result) workflowApplied = result.workflow_applied;
-    appendFormattedTables(result.tool_trace);
+    appendFormattedTables(mergeResultDisplays(result));
     if (result.workflow_run_context) {
-      lastWorkflowRun = result.workflow_run_context;
+      rememberWorkflowRun(result.workflow_run_context);
       appendWorkflowRetrieveButton(result.workflow_run_context);
     }
     appendRichBubble("assistant", result.reply || "(no response)");
@@ -5719,8 +5873,7 @@ async function _sendChatImpl() {
       appendSuggestionChips(result.suggestions);
     }
     appendToolTrace(result.tool_trace);
-    const out = { reply: result.reply, tables: (result.formatted_tables || []).map((t) => t.title), tools: (result.tool_trace || []).map((t) => t.name) };
-    showOutput(out);
+    showFormattedResultOutput(result, false);
     schedulePersistChatUi();
   } catch (e) {
     thinking?.remove();
@@ -5816,7 +5969,7 @@ if (!window.__edaMcpChatBound) {
   $("#chat-clear")?.addEventListener("click", () => {
     chatHistory = [];
     const runCtx = workflowRunContextFromPayload(payload);
-    if (runCtx) lastWorkflowRun = runCtx;
+    if (runCtx) rememberWorkflowRun(runCtx);
     workflowPending = null;
     workflowApplied = null;
     clearPersistedChatUi();
@@ -6139,7 +6292,9 @@ async function dryRunVnetTemplate() {
     if (confirmBtn) confirmBtn.disabled = !vnetWorkflowPending;
     const summary = result.reply || result.summary || result;
     setVnetTemplateResult(summary);
-    if (result.formatted_tables?.length) appendFormattedTables(result.tool_trace || []);
+    if (result.formatted_tables?.length || result.tool_trace?.length) {
+      appendFormattedTables(mergeResultDisplays(result));
+    }
   } finally {
     vnetActionInFlight = false;
     if (dryBtn) dryBtn.disabled = false;
@@ -6160,7 +6315,9 @@ async function confirmVnetTemplate() {
     vnetWorkflowPending = null;
     workflowPending = null;
     setVnetTemplateResult(result.reply || result.summary || "Applied.");
-    if (result.formatted_tables?.length) appendFormattedTables(result.tool_trace || []);
+    if (result.formatted_tables?.length || result.tool_trace?.length) {
+      appendFormattedTables(mergeResultDisplays(result));
+    }
   } catch (e) {
     setVnetTemplateResult(e.message, true);
     if (confirmBtn) confirmBtn.disabled = false;

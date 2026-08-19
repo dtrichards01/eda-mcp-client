@@ -357,8 +357,15 @@ async def try_start_workflow(
             except Exception:  # noqa: BLE001
                 pass
         trace_out.append(e)
-    for disp in exec_displays:
-        if any(t.get("display") is disp for t in trace_out):
+    for disp in formatted:
+        if not isinstance(disp, dict) or disp.get("type") in ("text", "error"):
+            continue
+        if any(
+            isinstance(t.get("display"), dict)
+            and t["display"].get("type") == disp.get("type")
+            and t["display"].get("title") == disp.get("title")
+            for t in trace_out
+        ):
             continue
         trace_out.append({"name": "workflow-result", "phase": "workflow-result", "display": disp})
 

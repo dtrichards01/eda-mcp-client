@@ -5,6 +5,19 @@ import json
 from typing import Any
 
 
+def to_plain_dict(value: Any) -> dict[str, Any]:
+    """Coerce a mapping or Pydantic model to a plain dict (never call .dict() on dict)."""
+    if isinstance(value, dict):
+        return value
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return model_dump()
+    legacy_dict = getattr(value, "dict", None)
+    if callable(legacy_dict):
+        return legacy_dict()
+    raise TypeError(f"Expected mapping, got {type(value).__name__}")
+
+
 def rows_from_tool_result(result: Any) -> list[dict[str, Any]]:
     """Extract tabular rows from MCP / API tool result payloads."""
     if not isinstance(result, dict):
@@ -41,6 +54,12 @@ def normalize_structured_content(
                     continue
                 else:
                     break
+
+    if structured is not None and not isinstance(structured, (dict, list)):
+        try:
+            structured = to_plain_dict(structured)
+        except TypeError:
+            pass
 
     if isinstance(structured, list):
         return {"data": structured}

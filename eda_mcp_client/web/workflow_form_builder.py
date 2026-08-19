@@ -18,6 +18,41 @@ ADDRESS_FAMILY_OPTIONS = [
 
 _ADDRESS_FAMILY_ALIASES = {"1": "IPv4", "2": "IPv6", "3": "DualStack", "ipv4": "IPv4", "ipv6": "IPv6", "dualstack": "DualStack"}
 
+_LIST_SPEC_KEYS = frozenset({
+    "isls", "islSelectors", "interSwitchLinks", "nodes", "nodeSelectors",
+})
+
+_MULTI_NODE_WORKFLOWS = frozenset({
+    "systemping", "routetrace", "routelookup", "attachmentlookup",
+    "checkdefaultbgppeers", "ping", "checkinterfaces",
+})
+
+
+def _spec(
+    name: str,
+    title: str,
+    *,
+    widget: str = "text",
+    required: bool = False,
+    default: str = "",
+    description: str = "",
+    options: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    field: dict[str, Any] = {
+        "name": name,
+        "path": f"spec.{name}",
+        "title": title,
+        "widget": widget,
+        "required": required,
+        "default": default,
+    }
+    if description:
+        field["description"] = description
+    if options:
+        field["options"] = options
+    return field
+
+
 _COMMON_META_FIELDS: list[dict[str, Any]] = [
     {
         "name": "name",
@@ -34,7 +69,7 @@ _COMMON_META_FIELDS: list[dict[str, Any]] = [
         "title": "Namespace",
         "widget": "namespace",
         "required": True,
-        "default": "eda",
+        "default": "",
     },
     {
         "name": "labels",
@@ -57,93 +92,61 @@ _COMMON_META_FIELDS: list[dict[str, Any]] = [
 ]
 
 _DIAGNOSTIC_EXTRA_FIELDS: dict[str, list[dict[str, Any]]] = {
-    "islping": [
-        {
-            "name": "addressFamily",
-            "path": "spec.addressFamily",
-            "title": "Address family",
-            "widget": "select",
-            "required": False,
-            "default": "DualStack",
-            "options": ADDRESS_FAMILY_OPTIONS,
-        },
-        {
-            "name": "count",
-            "path": "spec.count",
-            "title": "Count",
-            "widget": "number",
-            "required": False,
-            "default": "1",
-        },
-        {
-            "name": "isls",
-            "path": "spec.isls",
-            "title": "Inter-switch links",
-            "widget": "isl",
-            "required": False,
-            "default": "",
-            "description": "Select ISL(s) from cluster, or leave empty for all ISLs in fabric",
-        },
-        {
-            "name": "timeoutSeconds",
-            "path": "spec.timeoutSeconds",
-            "title": "Timeout (seconds)",
-            "widget": "number",
-            "required": False,
-            "default": "5",
-        },
-        {
-            "name": "fabric",
-            "path": "spec.fabric",
-            "title": "Fabric",
-            "widget": "fabric",
-            "required": False,
-            "default": "",
-            "description": "Optional — scopes ISLs via islSelectors (fabric = name)",
-        },
-        {
-            "name": "islSelectors",
-            "path": "spec.islSelectors",
-            "title": "ISL selectors",
-            "widget": "text",
-            "required": False,
-            "default": "",
-            "description": "Label expressions, comma-separated (e.g. fabric = pod-1)",
-        },
-    ],
     "edgeping": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
+        _spec("pingType", "Ping type", required=True, description="Edge ping type (required by WorkflowDefinition)"),
+        _spec("destination", "Destination", description="Target address to ping"),
+        _spec("interfaceResource", "Interface resource", description="Interface resource name"),
+        _spec("virtualNetwork", "Virtual network", widget="virtualnetwork"),
+        _spec("vlanId", "VLAN ID", widget="number"),
     ],
     "systemping": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
-    ],
-    "ping": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": "leaf-1"},
-        {"name": "destination", "path": "spec.destination", "title": "Destination", "widget": "text", "required": False, "default": "10.0.0.1"},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "text", "required": False, "default": ""},
-        {"name": "count", "path": "spec.count", "title": "Count", "widget": "number", "required": False, "default": "1"},
-        {"name": "timeoutSeconds", "path": "spec.timeoutSeconds", "title": "Timeout (seconds)", "widget": "number", "required": False, "default": "5"},
-    ],
-    "routelookup": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
-        {"name": "prefix", "path": "spec.prefix", "title": "Prefix", "widget": "text", "required": False, "default": "10.0.0.0/24"},
+        _spec("nodes", "Nodes", widget="nodes", description="TopoNodes to run system ping on"),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
+        _spec("addressFamily", "Address family", widget="select", default="DualStack", options=ADDRESS_FAMILY_OPTIONS),
+        _spec("count", "Count", widget="number", default="1"),
+        _spec("timeoutSeconds", "Timeout (seconds)", widget="number", default="5"),
     ],
     "routetrace": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": True, "default": "leaf-1"},
-        {"name": "prefix", "path": "spec.prefix", "title": "Prefix", "widget": "text", "required": False, "default": "10.0.0.0/24"},
+        _spec("address", "Address", required=True, default="10.0.0.1"),
+        _spec("networkInstance", "Network instance", required=True),
+        _spec("nodes", "Nodes", widget="nodes", required=True),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
+    ],
+    "routelookup": [
+        _spec("address", "Address", required=True, default="10.0.0.0/24"),
+        _spec("nodes", "Nodes", widget="nodes"),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
+        _spec("resolve", "Resolve", widget="checkbox", default="false", description="Resolve address before lookup"),
     ],
     "attachmentlookup": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": ""},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
+        _spec("address", "Address", required=True, default="10.0.0.1"),
+        _spec("nodes", "Nodes", widget="nodes"),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
     ],
     "checkdefaultbgppeers": [
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": ""},
+        _spec("nodes", "Nodes", widget="nodes"),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
+    ],
+    "ping": [
+        _spec("targetAddress", "Target address", required=True, default="10.0.0.1"),
+        _spec("nodes", "Nodes", widget="nodes"),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
+        _spec("networkInstance", "Network instance"),
+        _spec("count", "Count", widget="number", default="1"),
+        _spec("timeoutSeconds", "Timeout (seconds)", widget="number", default="5"),
     ],
     "checkinterfaces": [
-        {"name": "node", "path": "spec.node", "title": "Node", "widget": "node", "required": False, "default": "leaf-1"},
-        {"name": "fabric", "path": "spec.fabric", "title": "Fabric", "widget": "fabric", "required": False, "default": ""},
+        _spec("interfaceSelector", "Interface selector", description="Label expression for interfaces"),
+        _spec("nodeSelectors", "Node selectors", description="Label expressions, comma-separated"),
+        _spec("nodes", "Nodes", widget="nodes"),
+    ],
+    "islping": [
+        _spec("addressFamily", "Address family", widget="select", default="DualStack", options=ADDRESS_FAMILY_OPTIONS),
+        _spec("count", "Count", widget="number", default="1"),
+        _spec("timeoutSeconds", "Timeout (seconds)", widget="number", default="5"),
+        _spec("islSelectors", "Inter-switch link selectors", description="Label expressions, comma-separated (e.g. fabric = pod-1)"),
+        _spec("isls", "Inter-switch links", widget="isl", description="Select ISL(s), or leave empty for all in scope"),
+        _spec("fabric", "Fabric", widget="fabric", description="Optional — adds fabric = <name> to islSelectors"),
     ],
 }
 
@@ -268,30 +271,63 @@ def _normalize_address_family(val: Any) -> str | Any:
     return _ADDRESS_FAMILY_ALIASES.get(s.lower(), s)
 
 
+def _as_string_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if val is None:
+        return []
+    return _split_csv(str(val))
+
+
 def normalize_workflow_input_args(workflow_key: str, args: dict[str, Any]) -> dict[str, Any]:
     """Map friendly form/chat fields to WorkflowDefinition input CR spec."""
     key = (workflow_key or "").strip().lower()
     out = dict(args or {})
+
+    if out.get("timeout") and not out.get("timeoutSeconds"):
+        out["timeoutSeconds"] = out.pop("timeout")
+
+    if key in _MULTI_NODE_WORKFLOWS or key == "ping":
+        if out.get("node") and not out.get("nodes"):
+            node = out.pop("node")
+            out["nodes"] = [node] if isinstance(node, str) else list(node)
+        if out.get("nodes") and not isinstance(out["nodes"], list):
+            out["nodes"] = _as_string_list(out["nodes"])
+
+    if out.get("nodeSelectors") and not isinstance(out["nodeSelectors"], list):
+        out["nodeSelectors"] = _as_string_list(out["nodeSelectors"])
+
     if key == "ping":
-        if out.get("destination") and not out.get("address"):
-            out["address"] = out.pop("destination")
+        if out.get("destination") and not out.get("targetAddress"):
+            out["targetAddress"] = out.pop("destination")
+        if out.get("address") and not out.get("targetAddress"):
+            out["targetAddress"] = out.pop("address")
+
+    if key in ("routelookup", "routetrace"):
+        if out.get("prefix") and not out.get("address"):
+            out["address"] = out.pop("prefix")
         if out.get("node") and not out.get("nodes"):
             out["nodes"] = [out.pop("node")]
-        if out.get("timeout") and not out.get("timeoutSeconds"):
-            out["timeoutSeconds"] = out.pop("timeout")
-        return out
+
+    if key == "edgeping":
+        if out.get("node") and not out.get("nodes"):
+            out["nodes"] = [out.pop("node")]
+
+    if "resolve" in out:
+        val = out["resolve"]
+        if isinstance(val, str):
+            out["resolve"] = val.lower() in ("true", "1", "yes", "on")
+
+    if out.get("addressFamily") is not None:
+        out["addressFamily"] = _normalize_address_family(out["addressFamily"])
+
     if key != "islping":
         return out
 
     if out.get("interSwitchLinks") and not out.get("isls"):
         raw = out.pop("interSwitchLinks")
         out["isls"] = raw if isinstance(raw, list) else _split_csv(str(raw))
-    if out.get("timeout") and not out.get("timeoutSeconds"):
-        out["timeoutSeconds"] = out.pop("timeout")
     out.pop("node", None)
-
-    if out.get("addressFamily") is not None:
-        out["addressFamily"] = _normalize_address_family(out["addressFamily"])
 
     selectors: list[str] = []
     if isinstance(out.get("islSelectors"), list):
@@ -328,13 +364,20 @@ def form_values_to_workflow_args(
         path = field.get("path") if field else key
         if isinstance(raw, list):
             list_key = path.split(".")[-1] if "." in path else key
-            if list_key in ("isls", "islSelectors", "interSwitchLinks"):
+            if list_key in _LIST_SPEC_KEYS:
                 items = [str(x).strip() for x in raw if str(x).strip()]
                 if path.startswith("spec."):
                     spec[path.split(".", 1)[1]] = items
                 else:
                     flat[key] = items
                 continue
+        if field and field.get("widget") == "checkbox":
+            checked = raw is True or str(raw).lower() in ("true", "1", "yes", "on")
+            if path.startswith("spec."):
+                spec[path.split(".", 1)[1]] = checked
+            else:
+                flat[key] = checked
+            continue
         sval = str(raw).strip()
         if sval == "":
             continue
@@ -346,12 +389,12 @@ def form_values_to_workflow_args(
                 metadata[sub] = sval if sub != "count" else sval
         elif path.startswith("spec."):
             sub = path.split(".", 1)[1]
-            if sub in ("count", "timeout", "timeoutSeconds"):
+            if sub in ("count", "timeout", "timeoutSeconds", "vlanId"):
                 try:
                     spec[sub] = int(sval)
                 except ValueError:
                     spec[sub] = sval
-            elif sub in ("isls", "islSelectors"):
+            elif sub in _LIST_SPEC_KEYS:
                 spec[sub] = [x.strip() for x in sval.split(",") if x.strip()]
             elif sub == "addressFamily":
                 spec[sub] = _normalize_address_family(sval)

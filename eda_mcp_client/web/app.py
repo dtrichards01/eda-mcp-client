@@ -829,7 +829,13 @@ async def list_namespaces_api() -> dict[str, Any]:
             seen.add(name)
             names.append(name)
     names.sort()
-    return {"namespaces": names, "count": len(names)}
+    from eda_mcp_client.web.prompt_options import suggest_namespace
+
+    return {
+        "namespaces": names,
+        "count": len(names),
+        "suggested": suggest_namespace(names),
+    }
 
 @app.get("/api/transactions")
 async def list_transactions_api() -> dict[str, Any]:
@@ -1304,96 +1310,44 @@ async def prompt_form_schema(name: str) -> dict[str, Any]:
 
 @app.get("/api/prompts/options")
 async def prompt_field_options(field: str, namespace: str = "eda") -> dict[str, Any]:
-    """Dynamic dropdown options (namespaces, ISLs, ???) for prompt forms."""
+    """Dynamic dropdown options (namespaces, nodes, fabrics, vnets, ISLs) for prompt forms."""
     from eda_mcp_client.web.chat import execute_tool
+    from eda_mcp_client.web.prompt_options import (
+        fetch_fabric_options,
+        fetch_isl_options,
+        fetch_namespace_names,
+        fetch_node_options,
+        fetch_virtualnetwork_options,
+        suggest_namespace,
+    )
 
     async def _fetch(client):
         f = (field or "").lower()
         if f in ("namespace", "namespaces"):
-            ns_result = await execute_tool(
-                client,
-                "eql",
-                {"eql": '.namespace.resources.cr.core_eda_nokia_com.v1.namespace fields [name]'},
-            )
-            names: list[str] = []
-            if isinstance(ns_result, dict):
-                sc = ns_result.get("structuredContent") or ns_result
-                data = sc.get("data") if isinstance(sc, dict) else None
-                if isinstance(data, list):
-                    for row in data:
-                        if isinstance(row, dict):
-                            n = row.get("name") or (row.get("metadata") or {}).get("name")
-                            if n:
-                                names.append(str(n))
-            return {"field": field, "options": sorted(set(names)) or ["eda"]}
+            names = await fetch_namespace_names(execute_tool, client)
+            return {
+                "field": field,
+                "options": names or ["eda"],
+                "suggested": suggest_namespace(names),
+            }
+
+        ns = (namespace or "").strip() or "eda"
 
         if f in ("node", "nodes", "toponode", "toponodes"):
-            from eda_mcp_client.web.eql_namespace import scope_eql_to_namespace
-
-            eql = (
-                ".namespace.resources.cr.core_eda_nokia_com.v1.toponode "
-                "fields [name, spec.operatingSystem]"
-            )
-            eql = scope_eql_to_namespace(eql, namespace or None)
-            node_result = await execute_tool(client, "run_eda_eql", {"eql": eql})
-            options: list[dict[str, str]] = []
-            rows: list[Any] = []
-            if isinstance(node_result, dict):
-                sc = node_result.get("structuredContent") or node_result
-                if isinstance(sc, dict) and isinstance(sc.get("data"), list):
-                    rows = sc["data"]
-            for row in rows or []:
-                if not isinstance(row, dict):
-                    continue
-                nname = row.get("name") or ""
-                if not nname:
-                    continue
-                os_val = row.get("spec.operatingSystem") or row.get("operatingSystem") or ""
-                label = f"{nname} ({os_val})" if os_val else str(nname)
-                options.append({"value": str(nname), "label": label})
-            options.sort(key=lambda o: o["value"])
-            return {"field": field, "namespace": namespace, "options": options}
+            options = await fetch_node_options(execute_tool, client, ns)
+            return {"field": field, "namespace": ns, "options": options}
 
         if f in ("fabric", "fabrics"):
-            from eda_mcp_client.web.eql_namespace import scope_eql_to_namespace
+            options = await fetch_fabric_options(execute_tool, client, ns)
+            return {"field": field, "namespace": ns, "options": options}
 
-            eql = ".namespace.resources.cr.fabrics_eda_nokia_com.v1.fabric fields [name]"
-            eql = scope_eql_to_namespace(eql, namespace or None)
-            fab_result = await execute_tool(client, "run_eda_eql", {"eql": eql})
-            options: list[dict[str, str]] = []
-            rows: list[Any] = []
-            if isinstance(fab_result, dict):
-                sc = fab_result.get("structuredContent") or fab_result
-                if isinstance(sc, dict) and isinstance(sc.get("data"), list):
-                    rows = sc["data"]
-            for row in rows or []:
-                if not isinstance(row, dict):
-                    continue
-                fname = row.get("name") or ""
-                if fname:
-                    options.append({"value": str(fname), "label": str(fname)})
-            options.sort(key=lambda o: o["value"])
-            return {"field": field, "namespace": namespace, "options": options}
+        if f in ("virtualnetwork", "virtualnetworks", "vnet", "vnets"):
+            options = await fetch_virtualnetwork_options(execute_tool, client, ns)
+            return {"field": field, "namespace": ns, "options": options}
 
         if f in ("isl", "isls", "interswitchlinks", "interswitchlink"):
-            isl_result = await execute_tool(
-                client,
-                "list_eda_resources",
-                {"resource_type": "isl", "namespace": namespace},
-            )
-            options: list[dict[str, str]] = []
-            if isinstance(isl_result, dict):
-                sc = isl_result.get("structuredContent") or isl_result
-                data = sc.get("data") if isinstance(sc, dict) else None
-                if isinstance(data, list):
-                    for row in data:
-                        if not isinstance(row, dict):
-                            continue
-                        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-                        iname = row.get("name") or meta.get("name") or ""
-                        if iname:
-                            options.append({"value": str(iname), "label": str(iname)})
-            return {"field": field, "namespace": namespace, "options": options}
+            options = await fetch_isl_options(execute_tool, client, ns)
+            return {"field": field, "namespace": ns, "options": options}
 
         return {"field": field, "options": []}
 
@@ -1736,29 +1690,47 @@ class RetrieveWorkflowResultsRequest(BaseModel):
 async def retrieve_workflow_results(body: RetrieveWorkflowResultsRequest) -> dict[str, Any]:
     """Fetch or poll diagnostic workflow execution output (button in UI)."""
     from eda_mcp_client.web.chat import execute_tool
-    from eda_mcp_client.web.workflow_results import poll_workflow_execution_results
-
-    from eda_mcp_client.web.workflow_results import _normalize_workflow_key
+    from eda_mcp_client.web.workflow_results import (
+        _normalize_workflow_key,
+        poll_workflow_execution_results,
+        resolve_workflow_instance_name,
+    )
 
     wf_key = (body.workflow_key or "").strip()
     if not wf_key and body.workflow_definition:
         wf_key = _normalize_workflow_key(body.workflow_definition)
+    wf_def = (body.workflow_definition or body.workflow_key or "").strip()
     outcome: dict[str, Any] = {
-        "workflow_definition": body.workflow_definition or body.workflow_key or "",
+        "workflow_definition": wf_def,
         "workflow_key": wf_key,
     }
-    if body.workflow_name:
-        wf_cr_meta: dict[str, Any] = {"name": body.workflow_name}
-        if body.namespace:
-            wf_cr_meta["namespace"] = body.namespace
-        outcome["workflow_cr"] = {
-            "metadata": wf_cr_meta,
-            "spec": {"type": body.workflow_definition or wf_key or ""},
-        }
 
     async def _run(client):
         async def _exec(c, tool_name: str, tool_args: dict[str, Any]):
             return await execute_tool(c, tool_name, tool_args)
+
+        wf_name = (body.workflow_name or "").strip()
+        wf_ns = (body.namespace or "").strip() or None
+        resolved_name, resolved_ns = await resolve_workflow_instance_name(
+            _exec,
+            client,
+            workflow_name=wf_name or None,
+            workflow_definition=wf_def or None,
+            workflow_key=wf_key or None,
+            namespace=wf_ns,
+        )
+        wf_name = resolved_name or wf_name
+        wf_ns = resolved_ns or wf_ns
+        if wf_name or wf_ns:
+            wf_cr_meta: dict[str, Any] = {}
+            if wf_name:
+                wf_cr_meta["name"] = wf_name
+            if wf_ns:
+                wf_cr_meta["namespace"] = wf_ns
+            outcome["workflow_cr"] = {
+                "metadata": wf_cr_meta,
+                "spec": {"type": wf_def or wf_key or ""},
+            }
 
         polled = await poll_workflow_execution_results(
             _exec,
@@ -1775,12 +1747,24 @@ async def retrieve_workflow_results(body: RetrieveWorkflowResultsRequest) -> dic
             reply += "\n\n" + note
         if not displays:
             reply += "\n\nNo execution output yet. Try again in a few seconds."
+        wf_cr = outcome.get("workflow_cr") if isinstance(outcome.get("workflow_cr"), dict) else {}
+        wf_meta = wf_cr.get("metadata") if isinstance(wf_cr.get("metadata"), dict) else {}
+        wf_spec = wf_cr.get("spec") if isinstance(wf_cr.get("spec"), dict) else {}
+        run_context = None
+        if wf_meta.get("name") or wf_def or wf_key:
+            run_context = {
+                "workflow_name": str(wf_meta.get("name") or wf_name or "").strip(),
+                "workflow_key": wf_key,
+                "workflow_definition": wf_def,
+                "namespace": str(wf_meta.get("namespace") or wf_ns or "").strip() or None,
+            }
         return {
             "ok": bool(displays),
             "reply": reply,
             "formatted_tables": displays,
             "tool_trace": trace,
             "summary_note": note,
+            "workflow_run_context": run_context,
         }
 
     return await with_client(_run)

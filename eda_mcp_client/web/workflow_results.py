@@ -118,6 +118,65 @@ def _normalize_workflow_key(wf_key: str) -> str:
     return key
 
 
+def _definition_name_set(wf_def: str, wf_key: str) -> set[str]:
+    names: set[str] = set()
+    for raw in (wf_def, wf_key, _normalize_workflow_key(wf_def), _normalize_workflow_key(wf_key)):
+        val = (raw or "").strip().lower()
+        if val:
+            names.add(val)
+    if wf_key:
+        names.add(f"fabrics-{wf_key.strip().lower()}")
+    return names
+
+
+def _is_definition_only_name(name: str, wf_def: str, wf_key: str) -> bool:
+    """True when name is a WorkflowDefinition id, not a runtime Workflow CR instance."""
+    needle = (name or "").strip().lower()
+    if not needle:
+        return True
+    return needle in _definition_name_set(wf_def, wf_key)
+
+
+async def resolve_workflow_instance_name(
+    execute: ExecuteFn,
+    client: Any,
+    *,
+    workflow_name: str | None,
+    workflow_definition: str | None,
+    workflow_key: str | None,
+    namespace: str | None,
+) -> tuple[str, str | None]:
+    """Resolve fabrics-islping-123 style instance name from recent workflow runs."""
+    wf_def = (workflow_definition or "").strip()
+    wf_key = _normalize_workflow_key(workflow_key or workflow_definition or "")
+    name = (workflow_name or "").strip()
+    ns = (namespace or "").strip() or None
+
+    if name and not _is_definition_only_name(name, wf_def, wf_key):
+        return name, ns
+
+    wf_runs = await _try_tool(execute, client, "list_eda_workflow_runs", {"limit": 100})
+    rows = _rows(wf_runs)
+    type_needles = _definition_name_set(wf_def, wf_key)
+
+    for row in rows:
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        row_name = str(row.get("name") or meta.get("name") or "").strip()
+        if not row_name:
+            continue
+        row_ns = str(row.get(".namespace.name") or meta.get("namespace") or "").strip()
+        if ns and row_ns and row_ns != ns:
+            continue
+        spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+        spec_type = str(spec.get("type") or "").strip().lower()
+        if spec_type in type_needles or any(
+            needle and needle in row_name.lower() for needle in type_needles
+        ):
+            return row_name, row_ns or ns
+
+    return name or wf_def, ns
+
+
 def _format_workflow_row_display(row: dict[str, Any], wf_key: str) -> dict[str, Any] | None:
     from eda_mcp_client.web.workflow_runs import format_workflow_cr_output_display
 
@@ -144,7 +203,16 @@ def _name_candidates(
     inp: dict[str, Any],
 ) -> list[str]:
     names: list[str] = []
-    for n in (wf_name, wf_def, wf_key, str(inp.get("name") or "")):
+    for n in (wf_name, str(inp.get("name") or ""), wf_def, wf_key):
+        n = (n or "").strip()
+        if not n or n in names:
+            continue
+        if n != wf_name and _is_definition_only_name(n, wf_def, wf_key):
+            continue
+        names.append(n)
+    if wf_name and wf_name not in names:
+        names.insert(0, wf_name)
+    for n in (wf_def, wf_key):
         n = (n or "").strip()
         if n and n not in names:
             names.append(n)
@@ -304,6 +372,38 @@ async def _fetch_workflow_results_pass(
                 terminal = True
             break
 
+    needs_direct_fetch = (
+        wf_ns
+        and (
+            not workflow_rows
+            or not any(_row_has_result_payload(r) for r in workflow_rows)
+        )
+    )
+    if needs_direct_fetch:
+        from eda_mcp_client.web.workflow_cr import (
+            fetch_workflow_cr_via_kubectl,
+            fetch_workflow_via_workflows_v1_api,
+        )
+
+        for candidate in names:
+            row = await fetch_workflow_via_workflows_v1_api(candidate, wf_ns)
+            fetch_name = "workflows-v1-get-workflow"
+            if not row:
+                row = await fetch_workflow_cr_via_kubectl(candidate, wf_ns)
+                fetch_name = "kubectl-get-workflow"
+            if not row:
+                continue
+            trace.append({
+                "name": fetch_name,
+                "arguments": {"name": candidate, "namespace": wf_ns},
+                "phase": "workflow-result",
+                "result": {"structuredContent": {"data": [row]}},
+            })
+            workflow_rows = [row]
+            if _is_terminal_phase(_workflow_phase(row)) or _row_has_result_payload(row):
+                terminal = True
+            break
+
     return diagnostic_rows, workflow_rows, terminal
 
 
@@ -342,6 +442,32 @@ async def poll_workflow_execution_results(
     if not wf_key:
         spec = workflow_cr.get("spec") if isinstance(workflow_cr.get("spec"), dict) else {}
         wf_key = str(spec.get("type") or wf_def or "").strip().lower()
+
+    if not wf_name or _is_definition_only_name(wf_name, wf_def, wf_key):
+        resolved_name, resolved_ns = await resolve_workflow_instance_name(
+            execute,
+            client,
+            workflow_name=wf_name or None,
+            workflow_definition=wf_def or None,
+            workflow_key=wf_key or None,
+            namespace=str(inp.get("namespace") or meta.get("namespace") or "").strip() or None,
+        )
+        if resolved_name and not _is_definition_only_name(resolved_name, wf_def, wf_key):
+            wf_name = resolved_name
+            if not meta.get("name"):
+                meta = dict(meta)
+                meta["name"] = wf_name
+                workflow_cr = dict(workflow_cr)
+                workflow_cr["metadata"] = meta
+        if resolved_ns:
+            if not inp.get("namespace"):
+                inp = dict(inp)
+                inp["namespace"] = resolved_ns
+            if not meta.get("namespace"):
+                meta = dict(meta)
+                meta["namespace"] = resolved_ns
+                workflow_cr = dict(workflow_cr)
+                workflow_cr["metadata"] = meta
 
     result_resource = _result_resource_type(outcome, wf_key)
 

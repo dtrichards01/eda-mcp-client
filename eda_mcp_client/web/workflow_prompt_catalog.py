@@ -254,8 +254,17 @@ def format_diagnostic_workflow_run_display(payload: dict[str, Any]) -> dict[str,
     from eda_mcp_client.web.formatters import _markdown_table, format_tool_display
 
     if isinstance(payload, dict) and payload.get("executor") and payload.get("formatted_tables"):
-        tables = payload.get("formatted_tables") or []
-        primary = next((t for t in tables if isinstance(t, dict)), None)
+        tables = [t for t in (payload.get("formatted_tables") or []) if isinstance(t, dict)]
+        result_table = next(
+            (
+                t for t in tables
+                if t.get("type") == "table" and (t.get("rows") or t.get("markdown"))
+            ),
+            None,
+        )
+        if result_table:
+            return result_table
+        primary = tables[0] if tables else None
         if isinstance(primary, dict):
             return primary
 

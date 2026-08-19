@@ -14,7 +14,6 @@ def test_islping_schema_has_required_fields():
     fields = schema_fields_for_prompt("islping")
     names = [f["name"] for f in fields]
     assert "namespace" in names
-    assert "fabric" in names
     assert "addressFamily" in names
     assert "count" in names
     assert "isls" in names
@@ -84,11 +83,12 @@ def test_normalize_islping_fabric_to_selector():
 
 EXPECTED_FORM_REQUIRED: dict[str, frozenset[str]] = {
     "islping": frozenset({"namespace"}),
-    "edgeping": frozenset({"namespace", "node"}),
-    "ping": frozenset({"namespace"}),
-    "systemping": frozenset({"namespace", "node"}),
-    "routelookup": frozenset({"namespace", "node"}),
-    "attachmentlookup": frozenset({"namespace"}),
+    "edgeping": frozenset({"namespace", "pingType"}),
+    "ping": frozenset({"namespace", "targetAddress"}),
+    "systemping": frozenset({"namespace"}),
+    "routelookup": frozenset({"namespace", "address"}),
+    "routetrace": frozenset({"namespace", "address", "networkInstance", "nodes"}),
+    "attachmentlookup": frozenset({"namespace", "address"}),
     "checkdefaultbgppeers": frozenset({"namespace"}),
     "checkinterfaces": frozenset({"namespace"}),
 }
@@ -107,6 +107,17 @@ def test_islping_scope_fields_optional_in_form():
     for name in optional_scope:
         f = next(x for x in fields if x["name"] == name)
         assert f["required"] is False
+
+
+def test_ping_form_maps_target_address():
+    args = form_values_to_workflow_args("ping", {
+        "namespace": "eda",
+        "targetAddress": "10.0.0.1",
+        "nodes": "leaf-1,leaf-2",
+    })
+    norm = normalize_workflow_input_args("ping", args)
+    assert norm["targetAddress"] == "10.0.0.1"
+    assert norm["nodes"] == ["leaf-1", "leaf-2"]
 
 def test_resolve_workflow_definition_for_prompt_uses_kind_match():
     rows = [{

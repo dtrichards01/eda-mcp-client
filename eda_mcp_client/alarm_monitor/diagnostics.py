@@ -23,37 +23,43 @@ DIAGNOSTIC_WORKFLOWS: dict[str, DiagnosticWorkflow] = {
     "edgeping": DiagnosticWorkflow(
         key="edgeping", kind="EdgePing", title="Edge Ping",
         aliases=("edge-ping", "edge_ping"),
-        required_inputs=("namespace", "node"), optional_inputs=("fabric", "name"),
+        required_inputs=("namespace", "pingType"),
+        optional_inputs=("destination", "interfaceResource", "virtualNetwork", "vlanId", "name"),
         description="Ping from edge toward a remote target.",
     ),
     "systemping": DiagnosticWorkflow(
         key="systemping", kind="SystemPing", title="System Ping",
         aliases=("system-ping", "system_ping"),
-        required_inputs=("namespace", "node"), optional_inputs=("name",),
+        required_inputs=("namespace",),
+        optional_inputs=("nodes", "nodeSelectors", "addressFamily", "count", "timeoutSeconds", "name"),
         description="System-level reachability ping on a node.",
     ),
     "routetrace": DiagnosticWorkflow(
         key="routetrace", kind="RouteTrace", title="Route Trace",
         aliases=("route-trace", "route_trace"),
-        required_inputs=("namespace", "node"), optional_inputs=("prefix", "name"),
+        required_inputs=("namespace", "address", "networkInstance", "nodes"),
+        optional_inputs=("nodeSelectors", "name"),
         description="Trace route to a destination prefix.",
     ),
     "routelookup": DiagnosticWorkflow(
         key="routelookup", kind="RouteLookup", title="Route Lookup",
         aliases=("route-lookup", "route_lookup"),
-        required_inputs=("namespace", "node"), optional_inputs=("prefix", "name"),
+        required_inputs=("namespace", "address"),
+        optional_inputs=("nodes", "nodeSelectors", "resolve", "name"),
         description="Lookup route for a prefix on a node.",
     ),
     "attachmentlookup": DiagnosticWorkflow(
         key="attachmentlookup", kind="AttachmentLookup", title="Attachment Lookup",
         aliases=("attachment-lookup", "attachment_lookup"),
-        required_inputs=("namespace",), optional_inputs=("node", "fabric", "name"),
+        required_inputs=("namespace", "address"),
+        optional_inputs=("nodes", "nodeSelectors", "name"),
         description="Lookup service attachment state.",
     ),
     "checkdefaultbgppeers": DiagnosticWorkflow(
         key="checkdefaultbgppeers", kind="CheckDefaultBgpPeers", title="Check BGP",
         aliases=("check-bgp", "checkbgp", "check_default_bgp_peers"),
-        required_inputs=("namespace",), optional_inputs=("fabric", "node", "name"),
+        required_inputs=("namespace",),
+        optional_inputs=("nodes", "nodeSelectors", "name"),
         description="Validate default BGP peer health.",
     ),
     "techsupport": DiagnosticWorkflow(
@@ -63,20 +69,24 @@ DIAGNOSTIC_WORKFLOWS: dict[str, DiagnosticWorkflow] = {
         description="Collect tech-support bundle from a node.",
     ),
     "ping": DiagnosticWorkflow(
-        key="ping", kind="Ping", title="Ping", aliases=("oam-ping",),
-        required_inputs=("namespace",), optional_inputs=("node", "fabric", "name"),
+        key="ping", kind="Ping", title="Ping",
+        aliases=("oam-ping",),
+        required_inputs=("namespace", "targetAddress"),
+        optional_inputs=("nodes", "nodeSelectors", "networkInstance", "count", "timeoutSeconds", "name"),
         description="OAM ping workflow.",
     ),
     "checkinterfaces": DiagnosticWorkflow(
         key="checkinterfaces", kind="CheckInterfaces", title="Check Interfaces",
         aliases=("check-interfaces", "check_interfaces"),
-        required_inputs=("namespace",), optional_inputs=("node", "fabric", "name"),
+        required_inputs=("namespace",),
+        optional_inputs=("interfaceSelector", "nodeSelectors", "nodes", "name"),
         description="Check interface operational state.",
     ),
     "islping": DiagnosticWorkflow(
         key="islping", kind="IslPing", title="ISL Ping",
         aliases=("isl-ping", "isl_ping"),
-        required_inputs=("namespace",), optional_inputs=("fabric", "isls", "islSelectors", "addressFamily", "count", "timeoutSeconds", "name"),
+        required_inputs=("namespace",),
+        optional_inputs=("islSelectors", "isls", "fabric", "addressFamily", "count", "timeoutSeconds", "name"),
         description="Ping across inter-switch links in a fabric.",
     ),
 }
@@ -166,5 +176,5 @@ def validate_workflow_args(workflow_key: str, args: dict[str, Any]) -> list[str]
             or args.get("interSwitchLinks")
         )
         if not scoped:
-            missing.append("fabric|isls|islSelectors")
+            missing.append("islSelectors|isls|fabric")
     return missing
