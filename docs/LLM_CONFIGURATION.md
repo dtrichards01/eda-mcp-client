@@ -127,3 +127,14 @@ curl -s http://127.0.0.1:11434/api/tags
 # OpenAI-compatible
 curl -s "$CHAT_API_BASE/models" -H "Authorization: Bearer $CHAT_API_KEY"
 ```
+
+## Related lab projects (Aug 2026)
+
+| Project | Chat impact | Docs / skills |
+|---------|-------------|---------------|
+| **Microsegmentation demo** | List/show grouptag, associationpolicy, microsegmentationpolicy via prefetch | Repo eda-microsegmentation-demo; skill microsegmentation-reference.md |
+| **DCI labs** | Service/fabric/interconnect prefetch | eda-dci skill |
+| **Alarm watch** | Separate headless WSS feed | eda-alarm-watch skill |
+
+Qwen tuning checklist: reference-qwen.md. Cross-project index: projects.md under ~/.cursor/skills/eda/
+
